@@ -2,7 +2,7 @@
 
 Windows 上的极速文件名搜索工具，交互参考 voidtools Everything 1.4。原生 Win32 + C++20，使用 Windows SDK 与静态链接的 PCRE2，单个 `FlashFind.exe`，无需另装运行库。
 
-> 当前版本：**0.3.4（名称排序提速、增量更新修复）**。更新与性能实测见 [发布说明](docs/RELEASE_0.3.4.md)。界面设计见 [docs/UI_DESIGN.md](docs/UI_DESIGN.md)，路线图见 [PRODUCT_PLAN.md](PRODUCT_PLAN.md)。
+> 当前版本为 **0.3.5**，改进了连续搜索、文件操作和索引刷新。详见 [发布说明](docs/RELEASE_0.3.5.md)。界面设计见 [docs/UI_DESIGN.md](docs/UI_DESIGN.md)，路线图见 [PRODUCT_PLAN.md](PRODUCT_PLAN.md)。
 
 ## 主要功能
 
