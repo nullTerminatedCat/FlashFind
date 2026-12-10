@@ -13,6 +13,7 @@ enum : UINT {
     WM_APP_SHOW,
     WM_APP_SORT,
     WM_APP_ICONS,                      // 后台真实图标已就绪                       // 列头点击改变排序                       // 第二实例 -> 仅显示
+    WM_APP_SELECTION_CHANGED,
 };
 
 constexpr const wchar_t* kMainClass = L"FlashFind.MainWindow";

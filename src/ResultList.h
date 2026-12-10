@@ -25,11 +25,12 @@ public:
     void ClickColumn(int c);
     int SortClicks() const { return sortClicks_; }
     void SetFont(HFONT f, HFONT bold, int rowHeight);
-    bool OnNotify(NMHDR* nm, LRESULT* out);
+    bool OnNotify(NMHDR* nm, LRESULT* out, bool* selectionChanged = nullptr);
 
-    int SelectedCount() const;
+    int SelectedCount() const { return selectedCount_; }
     std::vector<uint32_t> Selection() const;
     int FocusedIndex() const;
+    void SelectRow(int row);
     void SelectAll();
     void ClearSelection();
     // F5：对当前结果集（有上限）从磁盘刷新 size/mtime 覆盖显示；不改索引结构
@@ -52,8 +53,8 @@ private:
     static bool WantsRealIcon(std::wstring_view ext);
     static bool GetSettingsVisible(int c);
     void UpdateHiddenColumns();
-    void SyncSelFromNotify(int row, UINT oldSt, UINT newSt);
-    void SyncSelRange(int from, int to, UINT oldSt, UINT newSt);
+    bool SyncSelFromNotify(int row, UINT oldSt, UINT newSt);
+    bool SyncSelRange(int from, int to, UINT oldSt, UINT newSt);
     void ApplySelToListView();
     uint64_t DisplaySize(uint32_t entry) const;
     uint64_t DisplayMtime(uint32_t entry) const;
@@ -81,6 +82,7 @@ private:
     HIMAGELIST rowHeightIl_ = nullptr;
     // 自持选中位图：LVS_OWNERDATA + 自绘下 GetItemState 在滚动后不可靠；以 sel_ 为准绘制/查询
     std::vector<uint8_t> sel_;
+    int selectedCount_ = 0;
     int focusRow_ = -1;
     bool applyingSel_ = false;  // ApplySelToListView 期间忽略 LVN 回写，避免清空 sel_
     struct AttrOv { uint64_t size = 0, mtime = 0; };

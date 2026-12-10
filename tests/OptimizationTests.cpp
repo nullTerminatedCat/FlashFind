@@ -3,6 +3,7 @@
 #include "../src/Usn.h"
 #include "../src/Search.h"
 #include "../src/Fold.h"
+#include "../src/ResultList.h"
 #include <winioctl.h>
 #include <cstdio>
 #include <chrono>
@@ -121,6 +122,115 @@ void GlobTests(Checks& check) {
     g_fastAscii = true;
 }
 
+void QueryFilterTests(Checks& check) {
+    const auto data = Fixture();
+    auto matches = [&](const wchar_t* text, const wchar_t* filter, MatchOpts opts = {}) {
+        auto query = CompileQuery(text, opts, filter);
+        std::vector<uint32_t> items;
+        SearchQuery(*data, *query, items, [] { return false; });
+        return items;
+    };
+    const std::vector<uint32_t> report{1};
+    check(matches(L"regex:^Report\\.txt$", L"") == report &&
+          matches(L"\"Report", L"") == report && matches(L"", L"ext:txt") == report,
+          "filename patterns and extension filter work individually");
+    check(matches(L"regex:^Report\\.txt$", L"ext:txt") == report,
+          "extension filter preserves an inline regular expression");
+    check(matches(L"\"Report", L"ext:txt") == report,
+          "extension filter applies while typing a quoted filename");
+    check(matches(L"Report|Docs", L"ext:txt") == report,
+          "extension filter applies to every OR branch");
+    MatchOpts opts;
+    opts.matchPath = true;
+    opts.matchRegex = true;
+    check(matches(L"^T:.*Report\\.txt$", L"ext:txt", opts) == report,
+          "regular expression mode respects the match path option");
+}
+
+LRESULT CALLBACK SelectionTestWindow(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(l);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    } else if (msg == WM_NOTIFY) {
+        auto* list = reinterpret_cast<ResultList*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        LRESULT result = 0;
+        if (list && list->OnNotify(reinterpret_cast<NMHDR*>(l), &result)) return result;
+    }
+    return DefWindowProcW(hwnd, msg, w, l);
+}
+
+void SelectionTests(Checks& check) {
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES};
+    InitCommonControlsEx(&controls);
+    WNDCLASSW window{};
+    window.hInstance = GetModuleHandleW(nullptr);
+    window.lpfnWndProc = SelectionTestWindow;
+    window.lpszClassName = L"FlashFind.SelectionTest";
+    RegisterClassW(&window);
+    ResultList list;
+    HWND parent = CreateWindowExW(0, window.lpszClassName, L"", WS_OVERLAPPEDWINDOW,
+                                 0, 0, 500, 300, nullptr, nullptr, window.hInstance, &list);
+    HWND view = parent ? list.Create(parent, 1) : nullptr;
+    check(view != nullptr, "selection test creates an owner-data list view");
+    if (!view) {
+        if (parent) DestroyWindow(parent);
+        return;
+    }
+
+    auto setResults = [&](std::shared_ptr<IndexData> data, bool descending = false) {
+        auto result = std::make_shared<SearchResult>();
+        result->data = std::move(data);
+        result->items = result->data->byName;
+        if (descending) std::reverse(result->items.begin(), result->items.end());
+        list.SetResults(std::move(result));
+    };
+    auto selectedPaths = [&] {
+        std::vector<std::wstring> paths;
+        for (auto item : list.Selection()) paths.push_back(list.Results()->data->FullPath(item));
+        std::sort(paths.begin(), paths.end());
+        return paths;
+    };
+
+    const auto data = Fixture();
+    setResults(data);
+    ListView_SetItemState(view, 0, LVIS_SELECTED, LVIS_SELECTED);
+    ListView_SetItemState(view, 1, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetSelectionMark(view, 0);
+    const std::vector<std::wstring> selected{L"T:\\Docs", L"T:\\Report.txt"};
+    check(selectedPaths() == selected, "native list state supports selecting multiple rows");
+    setResults(data, true);
+    check(selectedPaths() == selected, "sorting preserves the selected files");
+
+    VolumeData volume;
+    volume.info = data->volumes.front();
+    Add(volume, L"T:", kNoParent, true, 1);
+    Add(volume, L"Other.txt", 0, false, 4);
+    const auto docs = Add(volume, L"Docs", 0, true, 3);
+    Add(volume, L"Report.txt", docs, false, 5);
+    Add(volume, L"Report.txt", 0, false, 2);
+    std::vector<VolumeData> volumes{std::move(volume)};
+    setResults(Merge(volumes, 0));
+    check(selectedPaths() == selected, "reindexing preserves paths when entry numbers change and names repeat");
+    const int focus = list.FocusedIndex();
+    check(focus >= 0 && focus == ListView_GetNextItem(view, -1, LVNI_FOCUSED) &&
+          list.Results()->data->FullPath(list.Results()->items[static_cast<size_t>(focus)]) == L"T:\\Report.txt",
+          "reindexing preserves focus on the same file");
+    const int mark = ListView_GetSelectionMark(view);
+    check(mark >= 0 && list.Results()->data->Name(list.Results()->items[static_cast<size_t>(mark)]) == L"Docs",
+          "sorting and reindexing preserve the shift-selection anchor");
+
+    ListView_SetItemState(view, -1, 0, LVIS_SELECTED);
+    check(ListView_GetSelectedCount(view) == 0 && list.SelectedCount() == 0,
+          "native bulk deselection clears a partial selection");
+    list.SelectAll();
+    check(list.SelectedCount() == 5 && ListView_GetSelectedCount(view) == 5,
+          "bulk selection agrees with the native list count");
+    ListView_SetItemState(view, -1, 0, LVIS_SELECTED);
+    check(ListView_GetSelectedCount(view) == 0 && list.SelectedCount() == 0,
+          "native bulk deselection clears the displayed selection");
+    DestroyWindow(parent);
+}
+
 void NameOrderTests(Checks& check) {
     VolumeData v; v.info.root = L"T:";
     Add(v, L"T:", kNoParent, true, 1);
@@ -212,6 +322,8 @@ int OptimizationTest(bool benchmark) {
     MetadataTests(check);
     MovedInTests(check);
     GlobTests(check);
+    QueryFilterTests(check);
+    SelectionTests(check);
     NameOrderTests(check);
     if (benchmark) Benchmark(check);
     printf("[result] %s (%d failed)\n", check.failed ? "FAIL" : "PASS", check.failed);

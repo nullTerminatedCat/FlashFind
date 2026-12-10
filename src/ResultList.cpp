@@ -243,14 +243,67 @@ void ResultList::SetFont(HFONT f, HFONT bold, int rowHeight) {
     ListView_SetImageList(hwnd_, rowHeightIl_, LVSIL_SMALL);
 }
 
+static bool SameEntryPath(const IndexData& before, uint32_t oldId, const IndexData& after, uint32_t newId) {
+    // 路径区分大小写的目录中，同名项可以并存。按原始路径核对，避免把选中状态交给另一项。
+    for (int depth = 0; depth <= 512 && oldId != kNoParent && newId != kNoParent; ++depth) {
+        const auto& oldEntry = before.entries[oldId];
+        const auto& newEntry = after.entries[newId];
+        if (newEntry.IsDeleted() || oldEntry.IsDir() != newEntry.IsDir() || before.Name(oldId) != after.Name(newId)) return false;
+        oldId = oldEntry.parent;
+        newId = newEntry.parent;
+    }
+    return oldId == kNoParent && newId == kNoParent;
+}
+
+static uint32_t FindEntryAfterUpdate(const IndexData& before, uint32_t id, const IndexData& after) {
+    if (&before == &after) return id;
+    if (id < after.entries.size() && SameEntryPath(before, id, after, id)) return id;
+
+    // 重建或清理已删除记录会重编号。用名称索引缩小范围，核对完整路径以区分同名项。
+    const auto name = before.Name(id);
+    auto row = std::lower_bound(after.byName.begin(), after.byName.end(), name,
+                                [&](uint32_t item, std::wstring_view key) { return CompareFold(after.Name(item), key) < 0; });
+    for (; row != after.byName.end() && CompareFold(after.Name(*row), name) == 0; ++row) {
+        if (SameEntryPath(before, id, after, *row)) return *row;
+    }
+    return kNoParent;
+}
+
 void ResultList::SetResults(std::shared_ptr<SearchResult> r) {
+    if (res_ && r && res_->data == r->data && res_->items == r->items) {
+        res_ = std::move(r);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+
     std::unordered_set<uint32_t> keep;
-    uint32_t focusEntry = UINT32_MAX;
-    if (res_ && !sel_.empty()) {
-        for (size_t row = 0; row < sel_.size() && row < res_->items.size(); ++row)
-            if (sel_[row]) keep.insert(res_->items[row]);
-        if (focusRow_ >= 0 && static_cast<size_t>(focusRow_) < res_->items.size())
-            focusEntry = res_->items[static_cast<size_t>(focusRow_)];
+    uint32_t focusEntry = kNoParent, markEntry = kNoParent;
+    if (res_ && res_->data && r && r->data) {
+        const auto& before = *res_->data;
+        const auto& after = *r->data;
+        if (selectedCount_ > 0) {
+            keep.reserve(static_cast<size_t>(selectedCount_));
+            for (size_t row = 0; row < sel_.size(); ++row) {
+                if (!sel_[row]) continue;
+                uint32_t item = FindEntryAfterUpdate(before, res_->items[row], after);
+                if (item != kNoParent) keep.insert(item);
+            }
+        }
+        auto remapRow = [&](int row) {
+            if (row < 0 || static_cast<size_t>(row) >= res_->items.size()) return kNoParent;
+            return FindEntryAfterUpdate(before, res_->items[static_cast<size_t>(row)], after);
+        };
+        focusEntry = remapRow(focusRow_);
+        markEntry = remapRow(ListView_GetSelectionMark(hwnd_));
+
+        if (&before != &after && !attrOv_.empty()) {
+            decltype(attrOv_) remapped;
+            for (const auto& [id, attrs] : attrOv_) {
+                uint32_t item = FindEntryAfterUpdate(before, id, after);
+                if (item != kNoParent) remapped.emplace(item, attrs);
+            }
+            attrOv_ = std::move(remapped);
+        }
     }
 
     {
@@ -263,59 +316,72 @@ void ResultList::SetResults(std::shared_ptr<SearchResult> r) {
     if (!attrOv_.empty()) {
         if (!res_ || !res_->data) attrOv_.clear();
         else {
-            std::unordered_set<uint32_t> alive(res_->items.begin(), res_->items.end());
-            for (auto it = attrOv_.begin(); it != attrOv_.end(); ) {
-                if (!alive.count(it->first)) it = attrOv_.erase(it);
-                else ++it;
+            decltype(attrOv_) visible;
+            for (uint32_t id : res_->items) {
+                if (auto attrs = attrOv_.find(id); attrs != attrOv_.end()) visible.insert(*attrs);
+                if (visible.size() == attrOv_.size()) break;
+            }
+            attrOv_ = std::move(visible);
+        }
+    }
+    const int n = res_ ? static_cast<int>(res_->items.size()) : 0;
+    sel_.assign(static_cast<size_t>(n), 0);
+    focusRow_ = -1;
+    selectedCount_ = 0;
+
+    int firstSelected = -1, mark = -1;
+    if (!keep.empty() || focusEntry != kNoParent || markEntry != kNoParent) {
+        for (int row = 0; row < n; ++row) {
+            const uint32_t item = res_->items[static_cast<size_t>(row)];
+            if (item == focusEntry) focusRow_ = row;
+            if (item == markEntry) mark = row;
+            if (keep.contains(item)) {
+                sel_[static_cast<size_t>(row)] = 1;
+                if (selectedCount_++ == 0) firstSelected = row;
             }
         }
     }
-    int n = res_ ? static_cast<int>(res_->items.size()) : 0;
-    sel_.assign(static_cast<size_t>((std::max)(0, n)), 0);
-    focusRow_ = -1;
+    if (focusRow_ < 0) focusRow_ = firstSelected;
+
+    applyingSel_ = true;
     ListView_SetItemCountEx(hwnd_, n, LVSICF_NOSCROLL);
-
-    int restored = 0;
-    if (res_ && !keep.empty()) {
-        for (int row = 0; row < n; ++row) {
-            uint32_t e = res_->items[static_cast<size_t>(row)];
-            if (!keep.count(e)) continue;
-            sel_[static_cast<size_t>(row)] = 1;
-            ++restored;
-            if (e == focusEntry) focusRow_ = row;
-        }
-        if (focusRow_ < 0 && restored > 0) {
-            for (int row = 0; row < n; ++row)
-                if (sel_[static_cast<size_t>(row)]) { focusRow_ = row; break; }
-        }
-        ApplySelToListView();
-    } else {
-        ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-        if (n) ListView_EnsureVisible(hwnd_, 0, FALSE);
-    }
+    ApplySelToListView();
+    ListView_SetSelectionMark(hwnd_, mark >= 0 ? mark : focusRow_);
+    applyingSel_ = false;
+    if (n && focusRow_ < 0) ListView_EnsureVisible(hwnd_, 0, FALSE);
     InvalidateRect(hwnd_, nullptr, FALSE);
-}
-
-int ResultList::SelectedCount() const {
-    int c = 0;
-    for (uint8_t v : sel_) if (v) ++c;
-    return c;
 }
 
 int ResultList::FocusedIndex() const { return focusRow_; }
 
 std::vector<uint32_t> ResultList::Selection() const {
     std::vector<uint32_t> out;
-    if (!res_) return out;
-    out.reserve(static_cast<size_t>(SelectedCount()));
-    for (size_t i = 0; i < sel_.size() && i < res_->items.size(); ++i)
+    if (!res_ || selectedCount_ == 0) return out;
+    const auto count = static_cast<size_t>(selectedCount_);
+    out.reserve(count);
+    for (size_t i = 0; i < sel_.size() && out.size() < count; ++i)
         if (sel_[i]) out.push_back(res_->items[i]);
     return out;
+}
+
+void ResultList::SelectRow(int row) {
+    if (row < 0 || static_cast<size_t>(row) >= sel_.size()) return;
+    ClearSelection();
+    sel_[static_cast<size_t>(row)] = 1;
+    selectedCount_ = 1;
+    focusRow_ = row;
+    applyingSel_ = true;
+    ListView_SetItemState(hwnd_, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    ListView_SetSelectionMark(hwnd_, row);
+    applyingSel_ = false;
+    ListView_EnsureVisible(hwnd_, row, FALSE);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void ResultList::SelectAll() {
     if (sel_.empty()) return;
     std::fill(sel_.begin(), sel_.end(), static_cast<uint8_t>(1));
+    selectedCount_ = static_cast<int>(sel_.size());
     if (focusRow_ < 0) focusRow_ = 0;
     // 大数据量时逐条 SetItemState 会卡 UI；OWNERDATA 支持一次全选
     applyingSel_ = true;
@@ -326,8 +392,9 @@ void ResultList::SelectAll() {
 }
 
 void ResultList::ClearSelection() {
-    if (sel_.empty()) return;
+    if (selectedCount_ == 0) return;
     std::fill(sel_.begin(), sel_.end(), static_cast<uint8_t>(0));
+    selectedCount_ = 0;
     applyingSel_ = true;
     ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
     if (focusRow_ >= 0 && static_cast<size_t>(focusRow_) < sel_.size())
@@ -336,39 +403,41 @@ void ResultList::ClearSelection() {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void ResultList::SyncSelFromNotify(int row, UINT oldSt, UINT newSt) {
-    if (applyingSel_) return;
-    if (row < 0 || static_cast<size_t>(row) >= sel_.size()) return;
-    if ((oldSt ^ newSt) & LVIS_SELECTED)
-        sel_[static_cast<size_t>(row)] = (newSt & LVIS_SELECTED) ? 1 : 0;
+bool ResultList::SyncSelFromNotify(int row, UINT oldSt, UINT newSt) {
+    const int n = static_cast<int>(sel_.size());
+    if (applyingSel_ || row < -1 || row >= n) return false;
     if ((oldSt ^ newSt) & LVIS_FOCUSED) {
-        if (newSt & LVIS_FOCUSED) focusRow_ = row;
-        else if (focusRow_ == row) focusRow_ = -1;
+        if (row >= 0 && (newSt & LVIS_FOCUSED)) focusRow_ = row;
+        else if (row == -1 || focusRow_ == row) focusRow_ = -1;
     }
+    // ListView 用 iItem == -1 通知对所有行的状态修改。
+    if (row == -1) return SyncSelRange(0, n - 1, oldSt, newSt);
+    return SyncSelRange(row, row, oldSt, newSt);
 }
 
-void ResultList::SyncSelRange(int from, int to, UINT oldSt, UINT newSt) {
-    if (applyingSel_) return;
-    if (sel_.empty() || from < 0) return;
-    int a = from, b = to;
-    if (b < a) std::swap(a, b);
-    if (a >= static_cast<int>(sel_.size())) return;
-    b = (std::min)(b, static_cast<int>(sel_.size()) - 1);
-    if ((oldSt ^ newSt) & LVIS_SELECTED) {
-        const uint8_t v = (newSt & LVIS_SELECTED) ? 1 : 0;
-        for (int i = a; i <= b; ++i) sel_[static_cast<size_t>(i)] = v;
-    }
+bool ResultList::SyncSelRange(int from, int to, UINT oldSt, UINT newSt) {
+    if (applyingSel_ || sel_.empty() || !((oldSt ^ newSt) & LVIS_SELECTED)) return false;
+    if (to < from) std::swap(from, to);
+    if (from < 0 || from >= static_cast<int>(sel_.size())) return false;
+    to = (std::min)(to, static_cast<int>(sel_.size()) - 1);
+    const uint8_t value = (newSt & LVIS_SELECTED) ? 1 : 0;
+    const auto begin = sel_.begin() + from;
+    const auto end = sel_.begin() + to + 1;
+    const int count = begin == sel_.begin() && end == sel_.end()
+        ? selectedCount_ : static_cast<int>(std::count(begin, end, static_cast<uint8_t>(1)));
+    const int delta = (value ? to - from + 1 : 0) - count;
+    if (delta == 0) return false;
+    std::fill(begin, end, value);
+    selectedCount_ += delta;
+    return true;
 }
 
 void ResultList::ApplySelToListView() {
-    // ListView_SetItemState 会触发 LVN；applyingSel_ 期间忽略回写，避免清空 sel_。
-    applyingSel_ = true;
+    // 调用方已暂停 LVN 回写，避免原生控件清空正在恢复的选区。
     ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-    int nSel = 0;
-    for (uint8_t v : sel_) if (v) ++nSel;
-    if (nSel > 0 && nSel == static_cast<int>(sel_.size())) {
+    if (selectedCount_ > 0 && selectedCount_ == static_cast<int>(sel_.size())) {
         ListView_SetItemState(hwnd_, -1, LVIS_SELECTED, LVIS_SELECTED);
-    } else if (nSel > 0) {
+    } else if (selectedCount_ > 0) {
         // 稀疏选中：逐条同步（恢复选中场景）；全选已走上面的 -1
         for (size_t i = 0; i < sel_.size(); ++i) {
             if (!sel_[i]) continue;
@@ -379,7 +448,6 @@ void ResultList::ApplySelToListView() {
         UINT st = LVIS_FOCUSED | (sel_[static_cast<size_t>(focusRow_)] ? LVIS_SELECTED : 0);
         ListView_SetItemState(hwnd_, focusRow_, st, LVIS_FOCUSED | LVIS_SELECTED);
     }
-    applyingSel_ = false;
 }
 
 uint64_t ResultList::DisplaySize(uint32_t entry) const {
@@ -585,7 +653,7 @@ void ResultList::Paint(HDC target, const RECT& clip) {
     BitBlt(target, 0, top, cl.right, cl.bottom - top, dc, 0, top, SRCCOPY);
 }
 
-bool ResultList::OnNotify(NMHDR* nm, LRESULT* out) {
+bool ResultList::OnNotify(NMHDR* nm, LRESULT* out, bool* selectionChanged) {
     if (nm->hwndFrom != hwnd_) return false;
     switch (nm->code) {
     case LVN_GETDISPINFOW: {   // 供无障碍/提示使用；绘制不走这里
@@ -619,17 +687,19 @@ bool ResultList::OnNotify(NMHDR* nm, LRESULT* out) {
     case LVN_COLUMNCLICK: *out = 0; return true;   // 已在列表子类化中按 HDN_ITEMCLICK 处理
     case LVN_ITEMCHANGED: {
         auto* lv = reinterpret_cast<NMLISTVIEW*>(nm);
-        if ((lv->uChanged & LVIF_STATE) &&
+        if (!applyingSel_ && (lv->uChanged & LVIF_STATE) &&
             ((lv->uOldState ^ lv->uNewState) & (LVIS_SELECTED | LVIS_FOCUSED))) {
-            SyncSelFromNotify(lv->iItem, lv->uOldState, lv->uNewState);
+            const bool changed = SyncSelFromNotify(lv->iItem, lv->uOldState, lv->uNewState);
+            if (selectionChanged) *selectionChanged = changed;
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
         *out = 0; return true;
     }
     case LVN_ODSTATECHANGED: {
         auto* od = reinterpret_cast<NMLVODSTATECHANGE*>(nm);
-        SyncSelRange(od->iFrom, od->iTo, od->uOldState, od->uNewState);
-        InvalidateRect(hwnd_, nullptr, FALSE);
+        const bool changed = SyncSelRange(od->iFrom, od->iTo, od->uOldState, od->uNewState);
+        if (selectionChanged) *selectionChanged = changed;
+        if (changed) InvalidateRect(hwnd_, nullptr, FALSE);
         *out = 0; return true;
     }
     case LVN_ENDSCROLL: InvalidateRect(hwnd_, nullptr, FALSE); *out = 0; return true;

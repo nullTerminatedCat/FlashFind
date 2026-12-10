@@ -20,6 +20,7 @@ public:
     void ApplyStartup(const std::wstring& search, int filter, SortSpec sort, const std::wstring& select, bool reindex);
 
 private:
+    enum class SearchAction { None, SelectFirst, Open, OpenPath };
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
     LRESULT Handle(UINT, WPARAM, LPARAM);
     void OnCreate();
@@ -31,8 +32,10 @@ private:
     void BuildMenu();
     void StartIndex(bool force);
     void Refresh();   // F5：磁盘属性覆盖 + 增量索引
-    void RunSearch();
+    void RunSearch(bool criteriaChanged = false);
     void ScheduleSearch();   // 输入防抖
+    void RunSearchAction(SearchAction action);
+    void SelectStartupResult(const SearchResult& result);
     void UpdateStatus();
     void UpdateTitle();
 
@@ -40,7 +43,7 @@ private:
     void ShowAndFocus();
     void HideToTray();
 
-    void OpenItems(bool openPath);
+    void OpenItems(bool openPath, bool useFirstIfNone = false);
     void CopyPaths(bool nameOnly);
     void ShowProperties();
     bool ShowImagePreview();
@@ -74,9 +77,12 @@ private:
     ResultList list_;
     Indexer indexer_;
     std::unique_ptr<Searcher> searcher_;
+    uint64_t requestedSearch_ = 0;
+    SearchAction pendingSearchAction_ = SearchAction::None;
     Tray tray_;
     bool noteShown_ = false;
     bool softRefreshPending_ = false;  // F5：索引重搜后再刷一遍磁盘属性
+    bool selectionStatusPending_ = false;
     HotkeyManager hotkeys_;
     bool hotkeyFailed_ = false;
     HFONT font_ = nullptr, bold_ = nullptr;

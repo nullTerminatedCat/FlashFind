@@ -368,7 +368,7 @@ private:
         return PatLeaf(tok, false, neg, false);
     }
 public:
-    // 匹配名称；正则含 \\（转义的反斜杠）时匹配完整路径
+    // 开启路径匹配或正则含转义的反斜杠时匹配完整路径。
     int RegexLeaf(const std::wstring& pat) {
         QNode nd{}; nd.kind = QNode::Regex; nd.re = std::make_shared<RegexProg>();
         int ec = 0; PCRE2_SIZE eo = 0;
@@ -381,7 +381,7 @@ public:
         } else {
             nd.re->jit = pcre2_jit_compile_16(nd.re->code, PCRE2_JIT_COMPLETE) == 0;
         }
-        nd.needPath = pat.find(L"\\\\") != std::wstring::npos;
+        nd.needPath = opts_.matchPath || pat.find(L"\\\\") != std::wstring::npos;
         q_.hasRegex = true;
         return AddNode(std::move(nd));
     }
@@ -468,20 +468,23 @@ std::shared_ptr<Query> CompileQuery(const std::wstring& text, MatchOpts opts, co
     auto q = std::make_shared<Query>();
     q->opts = opts;
     if (opts.matchRegex) {
-        std::vector<uint32_t> kids;
-        if (!text.empty()) { Parser rp(*q, {}); kids.push_back(static_cast<uint32_t>(rp.RegexLeaf(text))); q->everything = false; }
-        if (!extra.empty()) { Parser ep(*q, Tokenize(extra)); int r = ep.ParseAnd(); if (r >= 0) kids.push_back(static_cast<uint32_t>(r)); }
-        if (kids.size() == 1) q->root = static_cast<int>(kids[0]);
-        else if (kids.size() > 1) { QNode a{}; a.kind = QNode::And; a.kids = kids; q->nodes.push_back(std::move(a)); q->root = static_cast<int>(q->nodes.size() - 1); }
-        if (q->root >= 0) { q->everything = false; Prepare(*q, static_cast<uint32_t>(q->root)); } else q->everything = true;
-        return q;
+        if (!text.empty()) q->root = Parser(*q, {}).RegexLeaf(text);
+    } else {
+        q->root = Parser(*q, Tokenize(text)).ParseAnd();
     }
-    std::wstring combined = extra.empty() ? text : (text.find_first_not_of(L" \t") == std::wstring::npos ? extra : L"<" + text + L"> " + extra);
-    Parser p(*q, Tokenize(combined));
-    q->root = p.ParseAnd();
-    if (q->hasRegex) q->everything = false;
+    if (!extra.empty()) {
+        // 单独解析筛选器，避免其字符进入用户输入的引号或正则表达式。
+        const int filter = Parser(*q, Tokenize(extra)).ParseAnd();
+        if (q->root < 0) {
+            q->root = filter;
+        } else if (filter >= 0) {
+            QNode both{QNode::And};
+            both.kids = {static_cast<uint32_t>(q->root), static_cast<uint32_t>(filter)};
+            q->nodes.push_back(std::move(both));
+            q->root = static_cast<int>(q->nodes.size() - 1);
+        }
+    }
     if (q->root >= 0) Prepare(*q, static_cast<uint32_t>(q->root));
-    if (q->root < 0) q->everything = true;
     return q;
 }
 
@@ -644,10 +647,21 @@ Searcher::~Searcher() {
     th_.join();
 }
 
-void Searcher::Request(const std::wstring& query, std::shared_ptr<const IndexData> data, SortSpec sort, MatchOpts opts, std::wstring filter) {
-    if (!data) return;
-    { std::lock_guard lk(mu_); query_ = query; filter_ = std::move(filter); opts_ = opts; data_ = std::move(data); sort_ = sort; pending_ = true; ++gen_; }
-    cv_.notify_all();
+uint64_t Searcher::Request(const std::wstring& query, std::shared_ptr<const IndexData> data, SortSpec sort, MatchOpts opts, std::wstring filter) {
+    if (!data) return 0;
+    uint64_t generation;
+    {
+        std::lock_guard lk(mu_);
+        query_ = query;
+        filter_ = std::move(filter);
+        opts_ = opts;
+        data_ = std::move(data);
+        sort_ = sort;
+        pending_ = true;
+        generation = ++gen_;
+    }
+    cv_.notify_one();
+    return generation;
 }
 
 std::shared_ptr<SearchResult> Searcher::Latest() { std::lock_guard lk(mu_); return latest_; }

@@ -54,8 +54,8 @@ class Searcher {
 public:
     explicit Searcher(HWND notify);
     ~Searcher();
-    // data 为空（索引未就绪）时直接丢弃请求，绝不发布 0 结果
-    void Request(const std::wstring& query, std::shared_ptr<const IndexData> data, SortSpec sort = {}, MatchOpts opts = {}, std::wstring filter = {});
+    // 返回请求代号。data 为空（索引未就绪）时返回 0，不发布结果。
+    uint64_t Request(const std::wstring& query, std::shared_ptr<const IndexData> data, SortSpec sort = {}, MatchOpts opts = {}, std::wstring filter = {});
     std::shared_ptr<SearchResult> Latest();
 
 private:

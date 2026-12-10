@@ -396,11 +396,15 @@ void MainWindow::Refresh() {
     StartIndex(false);
 }
 
-void MainWindow::RunSearch() {
+void MainWindow::RunSearch(bool criteriaChanged) {
+    if (criteriaChanged) pendingSearchAction_ = SearchAction::None;
     if (hwnd_) KillTimer(hwnd_, kSearchTimerId);
     UpdateTitle();
     auto snap = indexer_.Snapshot();
-    if (!snap) return;   // 索引未就绪：丢弃本次刷新，就绪后 WM_APP_INDEX_DONE 会重新搜索
+    if (!snap) {
+        requestedSearch_ = 0;   // 索引就绪后由 WM_APP_INDEX_DONE 重新搜索
+        return;
+    }
     int len = GetWindowTextLengthW(edit_);
     std::wstring q(static_cast<size_t>(len), L'\0');
     if (len) GetWindowTextW(edit_, q.data(), len + 1);
@@ -408,14 +412,36 @@ void MainWindow::RunSearch() {
     std::wstring fx = f > 0 && f < static_cast<int>(std::size(kFilters)) ? kFilters[f].expr : L"";
     auto& st = GetSettings();
     MatchOpts o; o.matchCase = st.matchCase; o.matchWholeWord = st.matchWholeWord; o.matchPath = st.matchPath; o.matchRegex = st.matchRegex;
-    searcher_->Request(q, std::move(snap), list_.Sort(), o, fx);
+    requestedSearch_ = searcher_->Request(q, std::move(snap), list_.Sort(), o, fx);
 }
 
 void MainWindow::ScheduleSearch() {
     // 标题即时刷新；搜索请求 50ms 防抖，连打字时少触发编译/扫描（Searcher 虽有 gen_ 取消，仍省调度与 CPU）
+    requestedSearch_ = 0;
+    pendingSearchAction_ = SearchAction::None;
     UpdateTitle();
     if (!hwnd_) return;
     SetTimer(hwnd_, kSearchTimerId, kSearchDebounceMs, nullptr);
+}
+
+void MainWindow::RunSearchAction(SearchAction action) {
+    const auto* result = list_.Results();
+    if (!result || result->generation != requestedSearch_) {
+        if (indexer_.Ready()) {
+            pendingSearchAction_ = action;
+            if (requestedSearch_ == 0) RunSearch();
+        }
+        return;
+    }
+    if (action == SearchAction::SelectFirst) {
+        if (!result->items.empty()) {
+            SetFocus(list_.Hwnd());
+            list_.SelectRow(0);
+            UpdateStatus();
+        }
+    } else {
+        OpenItems(action == SearchAction::OpenPath, true);
+    }
 }
 
 void MainWindow::UpdateTitle() {
@@ -530,14 +556,17 @@ void MainWindow::ShowAndFocus() {
     if (GetSettings().selectAllOnShow) SendMessageW(edit_, EM_SETSEL, 0, -1);
 }
 
-void MainWindow::HideToTray() { ShowWindow(hwnd_, SW_HIDE); }
+void MainWindow::HideToTray() {
+    pendingSearchAction_ = SearchAction::None;
+    ShowWindow(hwnd_, SW_HIDE);
+}
 
 // ---------- 结果操作 ----------
-void MainWindow::OpenItems(bool openPath) {
+void MainWindow::OpenItems(bool openPath, bool useFirstIfNone) {
     auto r = list_.Results();
-    if (!r) return;
+    if (!r || !r->data) return;
     auto sel = list_.Selection();
-    if (sel.empty() && !r->items.empty()) sel.push_back(r->items[0]);
+    if (useFirstIfNone && sel.empty() && !r->items.empty()) sel.push_back(r->items.front());
     for (auto i : sel) {
         std::wstring full = r->data->FullPath(i);
         if (openPath) {
@@ -891,6 +920,27 @@ void MainWindow::ApplyStartup(const std::wstring& search, int filter, SortSpec s
     startupSearch_ = search; startupFilter_ = filter; startupSort_ = sort; startupSelect_ = select; startupReindex_ = reindex;
 }
 
+void MainWindow::SelectStartupResult(const SearchResult& result) {
+    std::wstring_view path = startupSelect_;
+    if (path.ends_with(L'\\')) path.remove_suffix(1);
+    const auto separator = path.find_last_of(L'\\');
+    const auto name = separator == std::wstring_view::npos ? path : path.substr(separator + 1);
+    int caseInsensitiveMatch = -1;
+    for (size_t row = 0; row < result.items.size(); ++row) {
+        const uint32_t item = result.items[row];
+        if (CompareFold(result.data->Name(item), name) != 0) continue;
+        const auto full = result.data->FullPath(item);
+        std::wstring_view candidate = full;
+        if (candidate.ends_with(L'\\')) candidate.remove_suffix(1);
+        if (candidate == path) {
+            list_.SelectRow(static_cast<int>(row));
+            return;
+        }
+        if (caseInsensitiveMatch < 0 && CompareFold(candidate, path) == 0) caseInsensitiveMatch = static_cast<int>(row);
+    }
+    list_.SelectRow(caseInsensitiveMatch);
+}
+
 // ---------- 深色菜单栏 ----------
 // Windows 没有公开的深色菜单栏：拦截未公开的 UAH 消息自绘菜单栏（WM_UAHDRAWMENU / WM_UAHDRAWMENUITEM），
 // 并在 WM_NCPAINT / WM_NCACTIVATE 之后补画菜单栏下方那条 1px 浅色线。弹出菜单用 uxtheme 序号 135/136（SetPreferredAppMode / FlushMenuThemes）。
@@ -963,6 +1013,7 @@ bool MainWindow::PreTranslate(MSG& msg) {
     HWND lv = list_.Hwnd();
 
     if (k == VK_ESCAPE) {
+        pendingSearchAction_ = SearchAction::None;
         if (spacePreviewHeld_ || imagePreview_.Visible()) { spacePreviewHeld_ = false; HideImagePreview(); return true; }
         if (list_.SelectedCount() > 0) { list_.ClearSelection(); UpdateStatus(); return true; }
         if (GetWindowTextLengthW(edit_) > 0) { SetWindowTextW(edit_, L""); SetFocus(edit_); }
@@ -990,26 +1041,17 @@ bool MainWindow::PreTranslate(MSG& msg) {
     if (msg.hwnd == edit_) {
         if (ctrl && k == 'A') { SendMessageW(edit_, EM_SETSEL, 0, -1); return true; }
         if (k == VK_UP) { HistoryUpDown(-1); return true; }
-        if (k == VK_DOWN && GetKeyState(VK_MENU) >= 0) {
-            // Alt+Down 也可翻历史；普通 Down 仍进列表（无历史浏览时）
-            int len = GetWindowTextLengthW(edit_);
-            DWORD start = 0, end = 0; SendMessageW(edit_, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
-            if (historyPos_ >= 0 || (len == 0)) { HistoryUpDown(+1); return true; }
-        }
+        if (k == VK_DOWN && !alt && historyPos_ >= 0) { HistoryUpDown(+1); return true; }
         if (k == VK_DOWN || k == VK_NEXT) {
-            if (ListView_GetItemCount(lv) > 0) {
-                SetFocus(lv);
-                ListView_SetItemState(lv, -1, 0, LVIS_SELECTED);
-                ListView_SetItemState(lv, 0, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                ListView_EnsureVisible(lv, 0, FALSE);
-            }
+            RunSearchAction(SearchAction::SelectFirst);
             return true;
         }
         if (k == VK_RETURN) {
             int len = GetWindowTextLengthW(edit_);
             std::wstring q(static_cast<size_t>(len), L'\0'); if (len) GetWindowTextW(edit_, q.data(), len + 1);
             AddSearchHistory(q); historyPos_ = -1;
-            OpenItems(ctrl); return true;
+            RunSearchAction(ctrl ? SearchAction::OpenPath : SearchAction::Open);
+            return true;
         }
     } else if (msg.hwnd == lv) {
         if (k == VK_RETURN && alt) { ShowProperties(); return true; }
@@ -1024,7 +1066,7 @@ bool MainWindow::PreTranslate(MSG& msg) {
         if (ctrl && shift && k == 'C') { CopyPaths(false); return true; }
         if (k == VK_F2 && !ctrl && !alt) { Rename(); return true; }
         if (k == VK_DELETE && !ctrl && !alt) { Delete(shift); return true; }
-        if (k == VK_UP && ListView_GetNextItem(lv, -1, LVNI_FOCUSED) == 0 && !shift) { SetFocus(edit_); return true; }
+        if (k == VK_UP && !ctrl && !shift && !alt && list_.FocusedIndex() == 0) { SetFocus(edit_); return true; }
         if (k == VK_APPS || (shift && k == VK_F10)) {
             int f = list_.FocusedIndex(); RECT r{};
             if (f >= 0) ListView_GetItemRect(lv, f, &r, LVIR_LABEL);
@@ -1075,6 +1117,7 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
     }
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE) {
+            pendingSearchAction_ = SearchAction::None;
             // lParam = 即将激活的窗口；若是我们的预览浮层则不要关掉
             HWND other = reinterpret_cast<HWND>(l);
             if (spacePreviewHeld_ && other != imagePreview_.Hwnd()) {
@@ -1090,11 +1133,12 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (id == IDC_FILTER) {
-            if (HIWORD(w) == CBN_SELCHANGE) { GetSettings().filter = static_cast<int>(SendMessageW(filter_, CB_GETCURSEL, 0, 0)); RunSearch(); }
+            if (HIWORD(w) == CBN_SELCHANGE) { GetSettings().filter = static_cast<int>(SendMessageW(filter_, CB_GETCURSEL, 0, 0)); RunSearch(true); }
             return 0;
         }
         if (id == IDC_SEARCH) {
             if (HIWORD(w) == EN_CHANGE) ScheduleSearch();
+            if (HIWORD(w) == EN_KILLFOCUS) pendingSearchAction_ = SearchAction::None;
             if (HIWORD(w) == EN_SETFOCUS || HIWORD(w) == EN_KILLFOCUS) InvalidateRect(hwnd_, &searchRc_, FALSE);
             return 0;
         }
@@ -1130,10 +1174,10 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             int c = (id == IDM_COL_PATH) ? ColPath : (id == IDM_COL_EXT) ? ColExt : (id == IDM_COL_SIZE) ? ColSize : ColDate;
             list_.SetColumnVisible(c, !list_.ColumnVisible(c)); ApplyTheme(); break;
         }
-        case IDM_CASE: GetSettings().matchCase = !GetSettings().matchCase; SyncMenuFlags(); UpdateStatus(); RunSearch(); break;
-        case IDM_WHOLEWORD: GetSettings().matchWholeWord = !GetSettings().matchWholeWord; SyncMenuFlags(); UpdateStatus(); RunSearch(); break;
-        case IDM_MATCHPATH: GetSettings().matchPath = !GetSettings().matchPath; SyncMenuFlags(); UpdateStatus(); RunSearch(); break;
-        case IDM_REGEX: GetSettings().matchRegex = !GetSettings().matchRegex; SyncMenuFlags(); UpdateStatus(); RunSearch(); break;
+        case IDM_CASE: GetSettings().matchCase = !GetSettings().matchCase; SyncMenuFlags(); UpdateStatus(); RunSearch(true); break;
+        case IDM_WHOLEWORD: GetSettings().matchWholeWord = !GetSettings().matchWholeWord; SyncMenuFlags(); UpdateStatus(); RunSearch(true); break;
+        case IDM_MATCHPATH: GetSettings().matchPath = !GetSettings().matchPath; SyncMenuFlags(); UpdateStatus(); RunSearch(true); break;
+        case IDM_REGEX: GetSettings().matchRegex = !GetSettings().matchRegex; SyncMenuFlags(); UpdateStatus(); RunSearch(true); break;
         case IDM_HISTORY_ENABLE: GetSettings().historyEnabled = !GetSettings().historyEnabled; SyncMenuFlags(); break;
         case IDM_CLEAR_HISTORY: ClearSearchHistory(); break;
         case IDM_CUT: ClipboardFiles(true); break;
@@ -1171,19 +1215,32 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
     case WM_NOTIFY: {
         auto* nm = reinterpret_cast<NMHDR*>(l);
         LRESULT out = 0;
+        bool selectionChanged = false;
+        if (list_.OnNotify(nm, &out, &selectionChanged)) {
+            // 一次多选操作可能发出多条通知，合并状态栏更新。
+            if (selectionChanged && !selectionStatusPending_)
+                selectionStatusPending_ = PostMessageW(hwnd_, WM_APP_SELECTION_CHANGED, 0, 0) != FALSE;
+            return out;
+        }
         if (nm->hwndFrom == list_.Hwnd()) {
-            if (nm->code == NM_DBLCLK) { OpenItems(false); return 0; }
+            if (nm->code == NM_DBLCLK) {
+                LVHITTESTINFO hit{reinterpret_cast<const NMITEMACTIVATE*>(l)->ptAction};
+                if (ListView_SubItemHitTest(list_.Hwnd(), &hit) >= 0) OpenItems(false);
+                return 0;
+            }
             if (nm->code == NM_RCLICK) { POINT pt; GetCursorPos(&pt); ContextMenu(pt); return 0; }
             if (nm->code == LVN_BEGINDRAG || nm->code == LVN_BEGINRDRAG) {   // 拖出：CF_HDROP + Shell IDList
                 auto paths = SelectedPaths();
                 if (!paths.empty()) DragOut(hwnd_, paths);
                 return 0;
             }
-            if (nm->code == LVN_ITEMCHANGED || nm->code == LVN_ODSTATECHANGED) UpdateStatus();
         }
-        if (list_.OnNotify(nm, &out)) return out;
         return 0;
     }
+    case WM_APP_SELECTION_CHANGED:
+        selectionStatusPending_ = false;
+        UpdateStatus();
+        return 0;
     case WM_HOTKEY:
         if (w == HotkeyManager::kToggleId) Toggle();
         return 0;
@@ -1199,14 +1256,21 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_APP_RESULTS: {
         auto r = searcher_->Latest();
-        if (r && r->generation == static_cast<uint64_t>(w)) {
+        if (r && r->generation == requestedSearch_ && static_cast<WPARAM>(r->generation) == w) {
             lastSearchMs_ = r->elapsedMs;
             list_.SetResults(r);
             if (softRefreshPending_) {
                 softRefreshPending_ = false;
                 list_.RefreshAttrsFromDisk();
             }
+            const auto action = pendingSearchAction_;
+            pendingSearchAction_ = SearchAction::None;
+            if (!startupSelect_.empty()) {
+                if (action == SearchAction::None) SelectStartupResult(*r);
+                startupSelect_.clear();
+            }
             UpdateStatus();
+            if (action != SearchAction::None && GetFocus() == edit_) RunSearchAction(action);
         }
         return 0;
     }
@@ -1220,21 +1284,6 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
             if (startupReindex_) { StartIndex(true); return 0; }
         }
         RunSearch(); UpdateStatus();
-        if (!startupSelect_.empty()) {
-            // 选中匹配完整路径的第一项
-            auto r = list_.Results();
-            if (r && r->data) {
-                for (size_t row = 0; row < r->items.size(); ++row) {
-                    if (_wcsicmp(r->data->FullPath(r->items[row]).c_str(), startupSelect_.c_str()) == 0) {
-                        ListView_SetItemState(list_.Hwnd(), -1, 0, LVIS_SELECTED);
-                        ListView_SetItemState(list_.Hwnd(), static_cast<int>(row), LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                        ListView_EnsureVisible(list_.Hwnd(), static_cast<int>(row), FALSE);
-                        break;
-                    }
-                }
-            }
-            startupSelect_.clear();
-        }
         return 0;
     case WM_CLOSE:
         if (GetSettings().closeToTray) { HideToTray(); return 0; }
