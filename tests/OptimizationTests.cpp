@@ -1,4 +1,6 @@
 #include "OptimizationTests.h"
+#include "../src/App.h"
+#include "../src/Db.h"
 #include "../src/Index.h"
 #include "../src/Usn.h"
 #include "../src/Search.h"
@@ -147,16 +149,112 @@ void QueryFilterTests(Checks& check) {
           "regular expression mode respects the match path option");
 }
 
+void LaunchOptionTests(Checks& check) {
+    const auto folder = ParseLaunchOptions(LR"(FlashFind.exe -p "T:\Work Files\中文资料" -filter 文档)");
+    check(folder.search == LR"(path:"T:\Work Files\中文资料")" && folder.pathSearch && folder.filter == 3,
+          "Explorer directory paths with spaces and Unicode stay inside one search term");
+    const auto root = ParseLaunchOptions(LR"(FlashFind.exe -p "T:\")");
+    check(root.search == LR"(path:"T:\")", "Explorer drive root retains the trailing backslash");
+    const auto select = ParseLaunchOptions(LR"(FlashFind.exe -s "" -sort name -sort-ascending -select "T:\Work Files\a.txt")");
+    check(select.search && select.search->empty() && select.sortColumn == SortCol::Name &&
+          select.sortDescending == false && select.select == LR"(T:\Work Files\a.txt)",
+          "explicit empty search and default sort can be sent to an existing window");
+
+    VolumeData volume;
+    volume.info.root = L"T:";
+    Add(volume, L"T:", kNoParent, true, 1);
+    const auto work = Add(volume, L"Work Files", 0, true, 2);
+    const auto documents = Add(volume, L"中文资料", work, true, 3);
+    const auto target = Add(volume, L"a.txt", documents, false, 4);
+    Add(volume, L"Work Files 中文资料.txt", 0, false, 5);
+    std::vector<VolumeData> volumes{std::move(volume)};
+    auto data = Merge(volumes, 0);
+    auto query = CompileQuery(folder.search.value_or(L""), {}, L"ext:txt");
+    std::vector<uint32_t> items;
+    SearchQuery(*data, *query, items, [] { return false; });
+    check(items == std::vector<uint32_t>{target}, "the Explorer query matches the intended directory's files");
+}
+
 LRESULT CALLBACK SelectionTestWindow(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
+    auto* list = reinterpret_cast<ResultList*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCCREATE) {
         const auto* create = reinterpret_cast<const CREATESTRUCTW*>(l);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
     } else if (msg == WM_NOTIFY) {
-        auto* list = reinterpret_cast<ResultList*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         LRESULT result = 0;
         if (list && list->OnNotify(reinterpret_cast<NMHDR*>(l), &result)) return result;
+    } else if (msg == WM_APP_FILE_ATTRIBUTES && list) {
+        list->ApplyRefreshedAttrs();
+        return 0;
     }
     return DefWindowProcW(hwnd, msg, w, l);
+}
+
+template <class Predicate>
+bool PumpUntil(Predicate ready) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        if (ready()) return true;
+        Sleep(1);
+    } while (std::chrono::steady_clock::now() < until);
+    return false;
+}
+
+std::wstring MakeTempFile(Checks& check) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH];
+    const auto length = GetTempPathW(MAX_PATH, dir);
+    const bool created = length > 0 && length < MAX_PATH && GetTempFileNameW(dir, L"ffr", 0, path) != 0;
+    check(created, "refresh test creates a temporary fixture");
+    return created ? path : L"";
+}
+
+void AttributeRefreshTests(Checks& check, ResultList& list) {
+    const std::wstring path = MakeTempFile(check);
+    if (path.empty()) return;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    DWORD written = 0;
+    char bytes[42]{};
+    const bool sized = file != INVALID_HANDLE_VALUE && WriteFile(file, bytes, sizeof(bytes), &written, nullptr) && written == sizeof(bytes);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    check(sized, "attribute refresh fixture has a different size on disk");
+    const auto slash = path.find_last_of(L'\\');
+    const auto folder = path.substr(0, slash);
+    const auto name = path.substr(slash + 1);
+    auto setResults = [&](bool moved) {
+        VolumeData volume;
+        volume.info.root = folder;
+        Add(volume, folder.c_str(), kNoParent, true, 1);
+        if (moved) Add(volume, L"other-file.tmp", 0, false, 3);
+        const auto resultItem = Add(volume, name.c_str(), 0, false, 2);
+        std::vector<uint32_t> order;
+        for (int i = 0; i < 100; ++i) {
+            const auto missing = L"missing-refresh-file-" + std::to_wstring(i) + L".tmp";
+            order.push_back(Add(volume, missing.c_str(), 0, false, 4 + i));
+        }
+        order.push_back(resultItem);
+        std::vector<VolumeData> volumes{std::move(volume)};
+        auto result = std::make_shared<SearchResult>();
+        result->data = Merge(volumes, 0);
+        result->items = std::move(order);
+        list.SetResults(std::move(result));
+        return resultItem;
+    };
+    const auto original = setResults(false);
+    const HWND view = list.Hwnd();
+    ListView_SetItemState(view, 100, LVIS_SELECTED, LVIS_SELECTED);
+    const int page = std::max(0, ListView_GetCountPerPage(view));
+    list.RefreshAttrsFromDisk(page + 2);
+    check(list.DisplaySize(original) == 123, "F5 defers applying disk attributes until the UI receives a batch");
+    const auto remapped = setResults(true);
+    check(sized && PumpUntil([&] { return list.DisplaySize(remapped) == sizeof(bytes); }) &&
+          list.DisplaySize(original) == 123,
+          "F5 includes an off-screen selected file and remaps the reply to the same path after reindexing");
+    DeleteFileW(path.c_str());
+    list.RefreshAttrsFromDisk(page + 2);
+    check(PumpUntil([&] { return list.DisplaySize(remapped) == 123; }),
+          "a refreshed missing file drops its previous on-disk size override");
 }
 
 void SelectionTests(Checks& check) {
@@ -228,7 +326,134 @@ void SelectionTests(Checks& check) {
     ListView_SetItemState(view, -1, 0, LVIS_SELECTED);
     check(ListView_GetSelectedCount(view) == 0 && list.SelectedCount() == 0,
           "native bulk deselection clears the displayed selection");
+
+    setResults(data);
+    check(list.PasteDestination() == LR"(T:\)", "paste without a selection uses the first result's parent");
+    list.SelectRow(0);
+    check(list.PasteDestination() == LR"(T:\Docs)", "paste targets a selected directory itself");
+    list.SelectRow(1);
+    check(list.PasteDestination() == LR"(T:\)", "paste beside a selected file keeps the absolute drive root");
+    list.SelectRow(2);
+    check(list.PasteDestination() == LR"(T:\)", "paste accepts the selected drive root");
+    AttributeRefreshTests(check, list);
     DestroyWindow(parent);
+}
+
+LRESULT CALLBACK IndexProgressProc(HWND hwnd, UINT msg, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR ref) {
+    if (msg == WM_APP_INDEX_PROGRESS) {
+        ++*reinterpret_cast<int*>(ref);
+        return 0;
+    }
+    return DefSubclassProc(hwnd, msg, w, l);
+}
+
+void IndexRefreshTests(Checks& check) {
+    const std::wstring db = MakeTempFile(check);
+    if (db.empty()) return;
+    int progress = 0;
+    const HWND messages = CreateWindowExW(0, WC_STATICW, L"", 0, 0, 0, 0, 0,
+                                          HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr);
+    const bool observing = messages && SetWindowSubclass(messages, IndexProgressProc, 1, reinterpret_cast<DWORD_PTR>(&progress));
+    auto original = Fixture();
+    auto changed = std::make_shared<IndexData>(*original);
+    changed->entries.Mut(1).size = 456;
+    uint64_t bytes = 0;
+    if (observing && SaveDb(db, *original, false, &bytes)) {
+        Indexer indexer;
+        Indexer::Options options;
+        options.dbPath = db;
+        options.updateAfterLoad = false;
+        indexer.Start(messages, options);
+        check(PumpUntil([&] { return progress && !indexer.Busy() && indexer.Ready(); }),
+              "index worker loads the initial snapshot");
+        const auto initial = indexer.Snapshot();
+        check(SaveDb(db, *changed, false, &bytes), "refresh fixture publishes an updated database");
+        const int beforeRefresh = progress;
+        indexer.RequestRefresh();
+        check(PumpUntil([&] { return progress > beforeRefresh && !indexer.Busy(); }),
+              "manual refresh wakes the idle index worker");
+        const auto refreshed = indexer.Snapshot();
+        check(refreshed && refreshed == initial && refreshed->entries[1].size == 123 && !indexer.Stats().loadedFromDb,
+              "manual refresh keeps the in-memory snapshot instead of reloading a replaced cache");
+    } else {
+        check(false, "index refresh fixture saves the first database");
+    }
+    if (messages) DestroyWindow(messages);
+    DeleteFileW(db.c_str());
+    DeleteFileW((db + L".lock").c_str());
+}
+
+void ExtensionSortTests(Checks& check) {
+    VolumeData volume;
+    volume.info.root = L"T:";
+    Add(volume, L"T:", kNoParent, true, 1);
+    auto file = [&](const wchar_t* name) { return Add(volume, name, 0, false, volume.entries.size() + 1); };
+    const auto empty = file(L"README");
+    const auto folder = Add(volume, L"folder.txt", 0, true, 3);
+    const auto c = file(L"source.c"), h = file(L"header.h");
+    const auto cpp1 = file(L"source.cpp"), cpp2 = file(L"another.CPP");
+    const auto shorter = file(L"archive.tool");
+    const auto longA = file(L"archive.toolalpha-a"), longB = file(L"archive.toolalpha-b");
+    const auto unicode = file(L"archive.中文");
+    std::vector<VolumeData> volumes{std::move(volume)};
+    auto data = Merge(volumes, 0);
+    const std::vector<uint32_t> input{h, empty, cpp2, longB, c, folder, longA, cpp1, shorter, unicode};
+    auto asc = input, desc = input;
+    SortItems(*data, asc, {SortCol::Ext, false}, nullptr);
+    SortItems(*data, desc, {SortCol::Ext, true}, nullptr);
+    check(asc == std::vector<uint32_t>{empty, folder, c, cpp2, cpp1, h, shorter, longA, longB, unicode},
+          "extension sort uses full case-insensitive lexical order ascending with stable ties");
+    check(desc == std::vector<uint32_t>{unicode, longB, longA, shorter, h, cpp2, cpp1, c, empty, folder},
+          "extension sort reverses extension order while retaining ties");
+}
+
+std::shared_ptr<SearchResult> WaitForSearch(Searcher& search, uint64_t generation) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        auto result = search.Latest();
+        if (result && result->generation == generation) return result;
+        Sleep(1);
+    } while (std::chrono::steady_clock::now() < until);
+    return {};
+}
+
+void SearchRefinementTests(Checks& check) {
+    VolumeData volume;
+    volume.info.root = L"T:";
+    Add(volume, L"T:", kNoParent, true, 1);
+    for (const auto* name : {L"report.txt", L"reports.txt", L"report annual.txt", L"report Admin.doc", L"log.txt", L"报表年报.txt"})
+        Add(volume, name, 0, false, volume.entries.size() + 1);
+    std::vector<VolumeData> volumes{std::move(volume)};
+    auto data = Merge(volumes, 0);
+    Searcher search(nullptr);
+    auto compare = [&](const wchar_t* text, const wchar_t* filter, MatchOpts opts = {}) {
+        auto result = WaitForSearch(search, search.Request(text, data, {}, opts, filter));
+        auto query = CompileQuery(text, opts, filter);
+        std::vector<uint32_t> expected;
+        SearchQuery(*data, *query, expected, [] { return false; });
+        check(result && result->items == expected, "successive searches match the full scan in name order");
+    };
+    compare(L"rep", L"ext:txt");
+    compare(L"report", L"ext:txt");
+    compare(L"report ann", L"ext:txt");
+    compare(L"report ant", L"ext:txt");
+    compare(L"report ants", L"ext:txt");
+    compare(L"report", L"ext:txt");
+    compare(L"report|log", L"ext:txt");
+    compare(L"report", L"");
+    compare(L"report A", L"");
+    compare(L"report Ad", L"ext:doc");
+    compare(L"报", L"");
+    compare(L"报表", L"");
+    compare(L"report", L"", {.matchWholeWord = true});
+    compare(L"reports", L"", {.matchWholeWord = true});
+    compare(L"report", L"", {.matchRegex = true});
+    compare(L"report|log", L"", {.matchRegex = true});
+    compare(L"report", L"");
+    compare(L"report*.txt", L"");
+    compare(L"repo", L"");
+    data = Fixture();
+    compare(L"report", L"");
 }
 
 void NameOrderTests(Checks& check) {
@@ -251,22 +476,13 @@ void NameOrderTests(Checks& check) {
     }
     // 真实搜索线程：切换到其他列后，再切回名称排序，缓存仍须是名称升序。
     Searcher search(nullptr);
-    uint64_t previous = 0;
     for (auto sort : {SortSpec{SortCol::Name, false}, SortSpec{SortCol::Size, true},
                       SortSpec{SortCol::Name, true}, SortSpec{SortCol::Name, false}}) {
-        search.Request(L"", d, sort);
-        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        std::shared_ptr<SearchResult> result;
-        do {
-            result = search.Latest();
-            if (result && result->generation > previous) break;
-            Sleep(1);
-        } while (std::chrono::steady_clock::now() < until);
+        auto result = WaitForSearch(search, search.Request(L"", d, sort));
         auto reference = d->byName;
         SortItems(*d, reference, sort, nullptr);
-        check(result && result->generation > previous && result->items == reference,
+        check(result && result->items == reference,
               "search thread reuses name-ordered cache across sort changes");
-        if (result) previous = result->generation;
     }
 }
 
@@ -307,6 +523,28 @@ void Benchmark(Checks& check) {
     }
     printf("[bench] avoided name-sort arrays: %.2f MiB (name positions + sort keys; excludes merge scratch)\n",
            count * (sizeof(uint32_t) + 16.0) / (1024.0 * 1024.0));
+    Searcher search(nullptr);
+    std::vector<double> fullScan, refined;
+    const auto query = CompileQuery(L"file_00123");
+    std::vector<uint32_t> expected;
+    SearchQuery(*d, *query, expected, [] { return false; });
+    for (int pass = 0; pass < 6; ++pass) {
+        for (int path = 0; path < 2; ++path) {
+            const bool reuse = ((pass + path) & 1) != 0;
+            // 两组都执行同一个最终查询；上一轮是否为可收窄前缀决定扫描范围。
+            const auto previous = WaitForSearch(search, search.Request(reuse ? L"file_001" : L"file_002", d));
+            const auto result = WaitForSearch(search, search.Request(L"file_00123", d));
+            check(previous && previous->items.size() == 10000 && expected.size() == 100 && result && result->items == expected,
+                  "continuous search benchmark returns the same matches with or without prefix reuse");
+            if (pass && result) (reuse ? refined : fullScan).push_back(result->elapsedMs);
+        }
+    }
+    if (fullScan.size() == 5 && refined.size() == 5) {
+        std::sort(fullScan.begin(), fullScan.end());
+        std::sort(refined.begin(), refined.end());
+        printf("[bench] %zu objects, narrowed to 10000 candidates: full scan %.3f ms, refine %.3f ms (median)\n",
+               count, fullScan[2], refined[2]);
+    }
     LiveUpdater u(d);
     const auto begin = std::chrono::steady_clock::now();
     u.Apply(0, {}, {});
@@ -323,7 +561,11 @@ int OptimizationTest(bool benchmark) {
     MovedInTests(check);
     GlobTests(check);
     QueryFilterTests(check);
+    LaunchOptionTests(check);
     SelectionTests(check);
+    IndexRefreshTests(check);
+    ExtensionSortTests(check);
+    SearchRefinementTests(check);
     NameOrderTests(check);
     if (benchmark) Benchmark(check);
     printf("[result] %s (%d failed)\n", check.failed ? "FAIL" : "PASS", check.failed);

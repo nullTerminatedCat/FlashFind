@@ -981,6 +981,98 @@ static void InstallCrashDiag() {
         return EXCEPTION_EXECUTE_HANDLER; });
 }
 
+LaunchOptions ParseLaunchOptions(const wchar_t* commandLine) {
+    LaunchOptions options;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(commandLine, &argc);
+    if (!argv) return options;
+    auto eq = [](const wchar_t* a, const wchar_t* b) { return _wcsicmp(a, b) == 0; };
+    auto next = [&](int& i) -> const wchar_t* { return i + 1 < argc ? argv[++i] : nullptr; };
+    for (int i = 1; i < argc; ++i) {
+        const wchar_t* arg = argv[i];
+        if (eq(arg, L"-help") || eq(arg, L"-h") || eq(arg, L"-?")) { options.help = true; break; }
+        if (eq(arg, L"-exit") || eq(arg, L"-quit")) { options.quit = true; break; }
+        if (eq(arg, L"-startup")) options.hidden = true;
+        else if (eq(arg, L"-reindex")) options.reindex = true;
+        else if (eq(arg, L"-s") || eq(arg, L"-search")) {
+            if (const auto* search = next(i)) { options.search = search; options.pathSearch = false; }
+        } else if (eq(arg, L"-p") || eq(arg, L"-path")) {
+            if (const auto* value = next(i); value && *value) {
+                std::wstring path = value;
+                // Explorer 对以反斜杠结尾的路径也加引号。命令行解析会把末尾的 \" 读成引号。
+                if (path.ends_with(L'"')) path.back() = L'\\';
+                if (path.find(L'"') == std::wstring::npos) {
+                    std::replace(path.begin(), path.end(), L'/', L'\\');
+                    options.search = L"path:\"" + path + L'"';
+                    options.pathSearch = true;
+                }
+            }
+        } else if (eq(arg, L"-filter")) {
+            const auto* filter = next(i);
+            if (!filter) continue;
+            constexpr const wchar_t* names[] = {L"全部", L"音频", L"压缩文件", L"文档", L"可执行文件", L"文件夹", L"图片", L"视频"};
+            wchar_t* end = nullptr;
+            const long value = wcstol(filter, &end, 10);
+            if (end != filter && *end == 0 && value >= 0 && value < static_cast<long>(std::size(names))) {
+                options.filter = static_cast<int>(value);
+            } else {
+                for (int n = 0; n < static_cast<int>(std::size(names)); ++n) {
+                    if (eq(filter, names[n])) { options.filter = n; break; }
+                }
+            }
+        } else if (eq(arg, L"-sort")) {
+            const auto* col = next(i);
+            if (!col) continue;
+            if (eq(col, L"name")) options.sortColumn = SortCol::Name;
+            else if (eq(col, L"path")) options.sortColumn = SortCol::Path;
+            else if (eq(col, L"ext") || eq(col, L"extension")) options.sortColumn = SortCol::Ext;
+            else if (eq(col, L"size")) options.sortColumn = SortCol::Size;
+            else if (eq(col, L"date") || eq(col, L"date_modified")) options.sortColumn = SortCol::Date;
+        } else if (eq(arg, L"-sort-ascending")) options.sortDescending = false;
+        else if (eq(arg, L"-sort-descending")) options.sortDescending = true;
+        else if (eq(arg, L"-select")) {
+            if (const auto* select = next(i)) options.select = select;
+        } else if (eq(arg, L"-url")) {
+            if (const auto* url = next(i)) {
+                if (_wcsnicmp(url, L"es:", 3) == 0) url += 3;
+                if (url[0] == L'/' && url[1] == L'/') url += 2;
+                options.search = url;
+                options.pathSearch = false;
+            }
+        }
+    }
+    LocalFree(argv);
+    return options;
+}
+
+static void ActivateExistingWindow(const LaunchOptions& options, const wchar_t* commandLine) {
+    HWND window = FindWindowW(kMainClass, nullptr);
+    // 第二个进程可能在首个进程创建窗口之前启动。
+    if (!window && options.HasSearchOptions()) {
+        for (int i = 0; i < 40 && !window; ++i) {
+            Sleep(25);
+            window = FindWindowW(kMainClass, nullptr);
+        }
+    }
+    if (!window) return;
+    if (!options.hidden) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        AllowSetForegroundWindow(pid);
+    }
+    if (options.HasSearchOptions()) {
+        const size_t length = wcslen(commandLine) + 1;
+        if (length <= kMaxCommandLineChars) {
+            const COPYDATASTRUCT data{kSearchCommandCopyData, static_cast<DWORD>(length * sizeof(wchar_t)),
+                                      const_cast<wchar_t*>(commandLine)};
+            DWORD_PTR accepted = 0;
+            if (SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
+                                    SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &accepted) && accepted) return;
+        }
+    }
+    if (!options.hidden) PostMessageW(window, WM_APP_SHOW, 0, 0);
+}
+
 int App::Run(HINSTANCE inst, int show) {
     g_inst = inst;
     {
@@ -994,6 +1086,7 @@ int App::Run(HINSTANCE inst, int show) {
         if (mode == L"-svc-console") return SvcConsole();
         if (mode == L"-install-service") return InstallService();
         if (mode == L"-uninstall-service") return UninstallService();
+        if (mode == L"-selftest") return SelfTest();
         if (mode == L"-icontest") { InitFold(); return IconTest(arg); }
         if (mode == L"-sortclicktest") { InitFold(); g_fastAscii = true; return SortClickTest(); }
         if (mode == L"-scrolltest") { InitFold(); return ScrollTest(); }
@@ -1009,79 +1102,35 @@ int App::Run(HINSTANCE inst, int show) {
             return GTest(arg.empty() ? L"G:" : arg);
         }
     }
-    if (wcsstr(GetCommandLineW(), L"-selftest")) return SelfTest();
-
-    std::wstring cliSearch, cliSelect;
-    int cliFilter = -1; SortSpec cliSort{}; bool cliReindex = false, startHidden = false;
-    {
-        int argc = 0; LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-        auto eq = [](const wchar_t* a, const wchar_t* b) { return _wcsicmp(a, b) == 0; };
-        auto need = [&](int& i) -> const wchar_t* { return (i + 1 < argc) ? argv[++i] : L""; };
-        for (int i = 1; i < argc; ++i) {
-            const wchar_t* a = argv[i];
-            if (eq(a, L"-help") || eq(a, L"-h") || eq(a, L"-?")) {
-                MessageBoxW(nullptr,
-                    L"闪寻 FlashFind\n\n"
-                    L"FlashFind.exe [选项]\n\n"
-                    L"-s, -search <文本>     设置搜索\n"
-                    L"-p, -path <路径>       搜索路径（path:前缀）\n"
-                    L"-filter <序号|名称>    过滤器\n"
-                    L"-sort <name|path|ext|size|date>\n"
-                    L"-sort-ascending / -sort-descending\n"
-                    L"-select <完整路径>     选中结果\n"
-                    L"-reindex               强制重建索引\n"
-                    L"-url <es:搜索>         从 es: URL 设置搜索\n"
-                    L"-startup               后台启动（隐藏）\n"
-                    L"-exit, -quit            退出已运行的实例\n"
-                    L"-help                  显示本说明\n",
-                    L"闪寻 — 命令行", MB_OK | MB_ICONINFORMATION);
-                LocalFree(argv); return 0;
-            }
-            if (eq(a, L"-exit") || eq(a, L"-quit")) {
-                LocalFree(argv);
-                if (HWND h = FindWindowW(kMainClass, nullptr)) PostMessageW(h, WM_CLOSE, 0, 0);
-                return 0;
-            }
-            if (eq(a, L"-startup")) startHidden = true;
-            else if (eq(a, L"-reindex")) cliReindex = true;
-            else if (eq(a, L"-s") || eq(a, L"-search")) cliSearch = need(i);
-            else if (eq(a, L"-p") || eq(a, L"-path")) {
-                std::wstring path = need(i);
-                if (!path.empty()) cliSearch = L"path:" + path;
-            } else if (eq(a, L"-filter")) {
-                std::wstring f = need(i);
-                if (!f.empty() && f[0] >= L'0' && f[0] <= L'9') cliFilter = _wtoi(f.c_str());
-                else {
-                    const wchar_t* names[] = {L"全部", L"音频", L"压缩文件", L"文档", L"可执行文件", L"文件夹", L"图片", L"视频"};
-                    for (int k = 0; k < 8; ++k) if (_wcsicmp(f.c_str(), names[k]) == 0) { cliFilter = k; break; }
-                }
-            } else if (eq(a, L"-sort")) {
-                std::wstring c = need(i);
-                if (eq(c.c_str(), L"name")) cliSort.col = SortCol::Name;
-                else if (eq(c.c_str(), L"path")) cliSort.col = SortCol::Path;
-                else if (eq(c.c_str(), L"ext") || eq(c.c_str(), L"extension")) cliSort.col = SortCol::Ext;
-                else if (eq(c.c_str(), L"size")) cliSort.col = SortCol::Size;
-                else if (eq(c.c_str(), L"date") || eq(c.c_str(), L"date_modified")) cliSort.col = SortCol::Date;
-            } else if (eq(a, L"-sort-ascending")) cliSort.desc = false;
-            else if (eq(a, L"-sort-descending")) cliSort.desc = true;
-            else if (eq(a, L"-select")) cliSelect = need(i);
-            else if (eq(a, L"-url")) {
-                const wchar_t* q = need(i);
-                if (_wcsnicmp(q, L"es:", 3) == 0) q += 3;
-                if (q[0] == L'/' && q[1] == L'/') q += 2;
-                cliSearch = q;
-            }
-        }
-        LocalFree(argv);
+    const auto* commandLine = GetCommandLineW();
+    const auto options = ParseLaunchOptions(commandLine);
+    if (options.help) {
+        MessageBoxW(nullptr,
+            L"闪寻 FlashFind\n\n"
+            L"FlashFind.exe [选项]\n\n"
+            L"-s, -search <文本>     设置搜索\n"
+            L"-p, -path <路径>       搜索路径（path:前缀）\n"
+            L"-filter <序号|名称>    过滤器\n"
+            L"-sort <name|path|ext|size|date>\n"
+            L"-sort-ascending / -sort-descending\n"
+            L"-select <完整路径>     选中结果\n"
+            L"-reindex               强制重建索引\n"
+            L"-url <es:搜索>         从 es: URL 设置搜索\n"
+            L"-startup               后台启动（隐藏）\n"
+            L"-exit, -quit            退出已运行的实例\n"
+            L"-help                  显示本说明\n",
+            L"闪寻 — 命令行", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    if (options.quit) {
+        if (HWND h = FindWindowW(kMainClass, nullptr)) PostMessageW(h, WM_CLOSE, 0, 0);
+        return 0;
     }
 
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\FlashFind.Instance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (HWND h = FindWindowW(kMainClass, nullptr)) {
-            DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
-            AllowSetForegroundWindow(pid);
-            PostMessageW(h, WM_APP_SHOW, 0, 0);
-        }
+    if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
+        ActivateExistingWindow(options, commandLine);
+        CloseHandle(mutex);
         return 0;
     }
 
@@ -1094,8 +1143,7 @@ int App::Run(HINSTANCE inst, int show) {
     GetTheme().Resolve(GetSettings().theme);
 
     MainWindow wnd;
-    wnd.ApplyStartup(cliSearch, cliFilter, cliSort, cliSelect, cliReindex);
-    if (!wnd.Create(startHidden ? SW_HIDE : show)) return 1;
+    if (!wnd.Create(options.hidden ? SW_HIDE : show, options)) return 1;
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {

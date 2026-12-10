@@ -13,12 +13,9 @@ namespace ff {
 
 class MainWindow {
 public:
-    bool Create(int show);
+    bool Create(int show, const LaunchOptions& options);
     bool PreTranslate(MSG& msg);   // 键盘快捷键
     HWND Hwnd() const { return hwnd_; }
-    // 启动参数（命令行）
-    void ApplyStartup(const std::wstring& search, int filter, SortSpec sort, const std::wstring& select, bool reindex);
-
 private:
     enum class SearchAction { None, SelectFirst, Open, OpenPath };
     static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
@@ -35,7 +32,9 @@ private:
     void RunSearch(bool criteriaChanged = false);
     void ScheduleSearch();   // 输入防抖
     void RunSearchAction(SearchAction action);
-    void SelectStartupResult(const SearchResult& result);
+    void ApplyLaunchOptions(const LaunchOptions& options);
+    bool ReceiveSearchCommand(const COPYDATASTRUCT* data);
+    void SelectPendingResult(const SearchResult& result);
     void UpdateStatus();
     void UpdateTitle();
 
@@ -70,7 +69,7 @@ private:
     HBITMAP shieldBmp_ = nullptr;
     HWND renameEdit_ = nullptr; std::wstring renamePath_, renameOrig_; bool renameEnding_ = false;
     std::vector<std::wstring> historyCache_; int historyPos_ = -1; std::wstring historyDraft_;
-    std::wstring startupSearch_, startupSelect_; int startupFilter_ = -1; SortSpec startupSort_{}; bool startupReindex_ = false; bool startupApplied_ = false;
+    std::wstring pendingSelect_;
     IContextMenu2* cm2_ = nullptr;
     IContextMenu3* cm3_ = nullptr;
     int svcBtnW_ = 0;
@@ -81,7 +80,7 @@ private:
     SearchAction pendingSearchAction_ = SearchAction::None;
     Tray tray_;
     bool noteShown_ = false;
-    bool softRefreshPending_ = false;  // F5：索引重搜后再刷一遍磁盘属性
+    bool refreshAttrsOnResults_ = false;
     bool selectionStatusPending_ = false;
     HotkeyManager hotkeys_;
     bool hotkeyFailed_ = false;

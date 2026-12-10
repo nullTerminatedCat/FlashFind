@@ -137,6 +137,11 @@ bool UpdateDbVolumes(const std::wstring& path, const std::vector<VolumeInfo>& vo
 }
 
 bool SaveDb(const std::wstring& path, const IndexData& d, bool compress, uint64_t* bytesWritten) {
+    return SaveDb(path, d, d.volumes, compress, bytesWritten);
+}
+
+bool SaveDb(const std::wstring& path, const IndexData& d, const std::vector<VolumeInfo>& volumes,
+            bool compress, uint64_t* bytesWritten) {
     Writer w;
     // v4：条目/FRN 为逻辑连续数组（按块写出）；名称池按 1M 字符块写出（含块尾填充），加载时可直接按块装入
     const size_t namesUsed = d.names.Used();
@@ -166,7 +171,7 @@ bool SaveDb(const std::wstring& path, const IndexData& d, bool compress, uint64_
             CloseCompressor(c);
         }
     }
-    std::vector<uint8_t> vt = BuildVolTable(d.volumes);
+    std::vector<uint8_t> vt = BuildVolTable(volumes);
     DbHeader h{};
     memcpy(h.magic, "FFDB", 4);
     h.version = kDbVersion; h.flags = flags; h.headerSize = static_cast<uint32_t>(sizeof(DbHeader) + vt.size());

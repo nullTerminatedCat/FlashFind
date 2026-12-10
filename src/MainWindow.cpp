@@ -48,7 +48,7 @@ static const FilterDef kFilters[] = {
     {L"视频", L"ext:3g2;3gp;3gp2;3gpp;amr;amv;asf;avi;bdmv;bik;d2v;divx;drc;dsa;dsm;dss;dsv;evo;f4v;flc;fli;flic;flv;hdmov;ifo;ivf;m1v;m2p;m2t;m2ts;m2v;m4b;m4p;m4v;mkv;mp2v;mp4;mp4v;mpe;mpeg;mpg;mpls;mpv2;mpv4;mov;mts;ogm;ogv;pss;pva;qt;ram;ratdvd;rm;rmm;rmvb;roq;rpm;smil;smk;swf;tp;tpr;ts;vob;vp6;webm;wm;wmp;wmv"},
 };
 
-bool MainWindow::Create(int show) {
+bool MainWindow::Create(int show, const LaunchOptions& options) {
     HINSTANCE inst = App::Instance();
     iconBig_ = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), 0));
     iconSmall_ = static_cast<HICON>(LoadImageW(inst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0));
@@ -70,6 +70,8 @@ bool MainWindow::Create(int show) {
     hwnd_ = CreateWindowExW(0, kMainClass, kAppName, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
                             x, y, Scale(s.w, sdpi), Scale(s.h, sdpi), nullptr, nullptr, inst, this);
     if (!hwnd_) return false;
+    ApplyLaunchOptions(options);
+    StartIndex(options.reindex);
     if (show != SW_HIDE) {
         ShowWindow(hwnd_, s.maximized ? SW_SHOWMAXIMIZED : show);
         UpdateWindow(hwnd_);
@@ -116,8 +118,6 @@ void MainWindow::OnCreate() {
         tray_.ShowBalloon(kAppName, msg.c_str());
     }
     if (s.doubleCtrl) hotkeys_.EnableDoubleCtrl(hwnd_);
-
-    StartIndex(false);
 }
 
 // UAC 盾牌：SHGetStockIconInfo(SIID_SHIELD) 小图标 -> 32bpp 预乘 alpha 位图（菜单用）
@@ -383,17 +383,14 @@ void MainWindow::StartIndex(bool force) {
 
 
 void MainWindow::Refresh() {
-    // F5 软刷新（非全量重建）：
-    // 1) 对当前结果集从磁盘读 size/mtime 覆盖显示（立刻可见）
-    // 2) 用现有快照重搜（监控线程可能已写入 USN 变更）
-    // 3) StartIndex(false) 再推一把增量；完成后 RESULTS 里再刷一遍磁盘属性
-    // 全量重建：Ctrl+F5 / 菜单「重建索引」→ StartIndex(true)
-    softRefreshPending_ = true;
-    list_.RefreshAttrsFromDisk();
-    InvalidateRect(list_.Hwnd(), nullptr, FALSE);
-    UpdateStatus();
+    // 搜索已就绪时按当前视口取样；正在换搜索词时等新结果。索引增量由原索引线程处理。
+    const auto* result = list_.Results();
+    refreshAttrsOnResults_ = !result || result->generation != requestedSearch_;
+    if (!refreshAttrsOnResults_) list_.RefreshAttrsFromDisk();
     RunSearch();
-    StartIndex(false);
+    noteShown_ = false;
+    indexer_.RequestRefresh();
+    UpdateStatus();
 }
 
 void MainWindow::RunSearch(bool criteriaChanged) {
@@ -470,7 +467,7 @@ void MainWindow::UpdateStatus() {
             constexpr int kMaxSizeSum = 2000;
             if (sel <= kMaxSizeSum) {
                 unsigned long long total = 0;
-                for (auto i : list_.Selection()) total += r->data->entries[i].size;
+                for (auto i : list_.Selection()) total += list_.DisplaySize(i);
                 s += L"  ·  已选 " + WithThousands(static_cast<size_t>(sel)) + L" 个，" + FormatSize(total);
             } else {
                 s += L"  ·  已选 " + WithThousands(static_cast<size_t>(sel)) + L" 个";
@@ -567,16 +564,13 @@ void MainWindow::OpenItems(bool openPath, bool useFirstIfNone) {
     if (!r || !r->data) return;
     auto sel = list_.Selection();
     if (useFirstIfNone && sel.empty() && !r->items.empty()) sel.push_back(r->items.front());
+    if (openPath) {
+        OpenItemLocations(*r->data, sel);
+        return;
+    }
     for (auto i : sel) {
         std::wstring full = r->data->FullPath(i);
-        if (openPath) {
-            if (PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(full.c_str())) {
-                SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
-                ILFree(pidl);
-            }
-        } else {
-            ShellExecuteW(hwnd_, nullptr, full.c_str(), nullptr, r->data->ParentPath(i).c_str(), SW_SHOWNORMAL);
-        }
+        ShellExecuteW(hwnd_, nullptr, full.c_str(), nullptr, r->data->ParentPath(i).c_str(), SW_SHOWNORMAL);
     }
 }
 
@@ -857,15 +851,7 @@ void MainWindow::ClipboardFiles(bool cut) {
 }
 
 void MainWindow::PasteFiles() {
-    // 粘贴到第一个选中项的父目录，否则到第一个结果的父目录
-    std::wstring dest;
-    auto paths = SelectedPaths();
-    if (!paths.empty()) {
-        auto slash = paths[0].find_last_of(L'\\');
-        dest = slash == std::wstring::npos ? paths[0] : paths[0].substr(0, slash);
-    } else if (auto r = list_.Results(); r && r->data && !r->items.empty()) {
-        dest = r->data->ParentPath(r->items[0]);
-    }
+    const auto dest = list_.PasteDestination();
     if (dest.empty()) { MessageBoxW(hwnd_, L"请先选中一个目标文件夹（或结果中的文件）。", kAppName, MB_ICONINFORMATION); return; }
     std::wstring err;
     if (!ClipboardPaste(hwnd_, dest, err) && !err.empty() && err != L"操作被取消")
@@ -916,12 +902,47 @@ void MainWindow::HistoryUpDown(int delta) {
     RunSearch();
 }
 
-void MainWindow::ApplyStartup(const std::wstring& search, int filter, SortSpec sort, const std::wstring& select, bool reindex) {
-    startupSearch_ = search; startupFilter_ = filter; startupSort_ = sort; startupSelect_ = select; startupReindex_ = reindex;
+void MainWindow::ApplyLaunchOptions(const LaunchOptions& options) {
+    if (options.filter >= 0 && options.filter < static_cast<int>(std::size(kFilters))) {
+        SendMessageW(filter_, CB_SETCURSEL, options.filter, 0);
+    }
+    if (options.sortColumn || options.sortDescending) {
+        auto sort = list_.Sort();
+        if (options.sortColumn) sort = {*options.sortColumn, false};
+        if (options.sortDescending) sort.desc = *options.sortDescending;
+        list_.SetSort(sort);
+    }
+    if (options.search) {
+        auto& settings = GetSettings();
+        if (options.pathSearch && (settings.matchRegex || settings.matchWholeWord)) {
+            // 资源管理器传来的目录是路径字面量。
+            settings.matchRegex = false;
+            settings.matchWholeWord = false;
+            SyncMenuFlags();
+        }
+        historyPos_ = -1;
+        SetWindowTextW(edit_, options.search->c_str());
+    }
+    pendingSelect_ = options.select;
+    RunSearch(true);
 }
 
-void MainWindow::SelectStartupResult(const SearchResult& result) {
-    std::wstring_view path = startupSelect_;
+bool MainWindow::ReceiveSearchCommand(const COPYDATASTRUCT* data) {
+    if (!data || data->dwData != kSearchCommandCopyData || !data->lpData ||
+        data->cbData % sizeof(wchar_t) != 0) return false;
+    const size_t length = data->cbData / sizeof(wchar_t);
+    if (length < 2 || length > kMaxCommandLineChars) return false;
+    const auto* commandLine = static_cast<const wchar_t*>(data->lpData);
+    if (commandLine[length - 1] != L'\0' || wmemchr(commandLine, L'\0', length - 1)) return false;
+    const auto options = ParseLaunchOptions(commandLine);
+    if (options.help || options.quit || !options.HasSearchOptions()) return false;
+    ApplyLaunchOptions(options);
+    if (!options.hidden) ShowAndFocus();
+    return true;
+}
+
+void MainWindow::SelectPendingResult(const SearchResult& result) {
+    std::wstring_view path = pendingSelect_;
     if (path.ends_with(L'\\')) path.remove_suffix(1);
     const auto separator = path.find_last_of(L'\\');
     const auto name = separator == std::wstring_view::npos ? path : path.substr(separator + 1);
@@ -1241,11 +1262,15 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
         selectionStatusPending_ = false;
         UpdateStatus();
         return 0;
+    case WM_APP_FILE_ATTRIBUTES:
+        if (list_.ApplyRefreshedAttrs() && list_.SelectedCount() > 0) UpdateStatus();
+        return 0;
     case WM_HOTKEY:
         if (w == HotkeyManager::kToggleId) Toggle();
         return 0;
     case WM_APP_TOGGLE: Toggle(); return 0;
     case WM_APP_SHOW: ShowAndFocus(); return 0;
+    case WM_COPYDATA: return ReceiveSearchCommand(reinterpret_cast<const COPYDATASTRUCT*>(l));
     case WM_APP_SORT: RunSearch(); return 0;
     case WM_APP_TRAY:
         switch (LOWORD(l)) {
@@ -1259,15 +1284,15 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
         if (r && r->generation == requestedSearch_ && static_cast<WPARAM>(r->generation) == w) {
             lastSearchMs_ = r->elapsedMs;
             list_.SetResults(r);
-            if (softRefreshPending_) {
-                softRefreshPending_ = false;
+            if (refreshAttrsOnResults_) {
+                refreshAttrsOnResults_ = false;
                 list_.RefreshAttrsFromDisk();
             }
             const auto action = pendingSearchAction_;
             pendingSearchAction_ = SearchAction::None;
-            if (!startupSelect_.empty()) {
-                if (action == SearchAction::None) SelectStartupResult(*r);
-                startupSelect_.clear();
+            if (!pendingSelect_.empty()) {
+                if (action == SearchAction::None) SelectPendingResult(*r);
+                pendingSelect_.clear();
             }
             UpdateStatus();
             if (action != SearchAction::None && GetFocus() == edit_) RunSearchAction(action);
@@ -1275,16 +1300,7 @@ LRESULT MainWindow::Handle(UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_APP_INDEX_PROGRESS: UpdateStatus(); return 0;
-    case WM_APP_INDEX_DONE:
-        if (!startupApplied_) {
-            startupApplied_ = true;
-            if (startupFilter_ >= 0 && filter_) SendMessageW(filter_, CB_SETCURSEL, startupFilter_, 0);
-            if (startupSort_.col != SortCol::Name || startupSort_.desc) list_.SetSort(startupSort_);
-            if (!startupSearch_.empty()) SetWindowTextW(edit_, startupSearch_.c_str());
-            if (startupReindex_) { StartIndex(true); return 0; }
-        }
-        RunSearch(); UpdateStatus();
-        return 0;
+    case WM_APP_INDEX_DONE: RunSearch(); UpdateStatus(); return 0;
     case WM_CLOSE:
         if (GetSettings().closeToTray) { HideToTray(); return 0; }
         DestroyWindow(hwnd_);

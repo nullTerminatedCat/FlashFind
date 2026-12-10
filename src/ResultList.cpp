@@ -9,6 +9,7 @@
 #include <objbase.h>
 #include <uxtheme.h>
 #include <algorithm>
+#include <chrono>
 
 namespace ff {
 
@@ -152,6 +153,16 @@ void ResultList::IconWorker() {
 }
 
 ResultList::~ResultList() {
+    if (attrThread_.joinable()) {
+        {
+            std::lock_guard lk(attrMu_);
+            attrQuit_ = true;
+            ++attrGeneration_;
+        }
+        attrCv_.notify_one();
+        CancelSynchronousIo(attrThread_.native_handle());
+        attrThread_.join();
+    }
     if (!iconTh_.empty()) { { std::lock_guard lk(iconMu_); iconQuit_ = true; } iconCv_.notify_all(); for (auto& t : iconTh_) t.join(); }
     if (memDc_) { SelectObject(memDc_, memOld_); DeleteObject(memBmp_); DeleteDC(memDc_); }
     if (rowHeightIl_) ImageList_Destroy(rowHeightIl_);
@@ -364,6 +375,16 @@ std::vector<uint32_t> ResultList::Selection() const {
     return out;
 }
 
+std::wstring ResultList::PasteDestination() const {
+    if (!res_ || !res_->data || res_->items.empty()) return {};
+    const auto& data = *res_->data;
+    if (selectedCount_ == 0) return data.ParentPath(res_->items.front());
+
+    const auto row = std::find(sel_.begin(), sel_.end(), uint8_t{1}) - sel_.begin();
+    const auto item = res_->items[static_cast<size_t>(row)];
+    return data.entries[item].IsDir() ? data.FullPath(item) : data.ParentPath(item);
+}
+
 void ResultList::SelectRow(int row) {
     if (row < 0 || static_cast<size_t>(row) >= sel_.size()) return;
     ClearSelection();
@@ -463,20 +484,107 @@ uint64_t ResultList::DisplayMtime(uint32_t entry) const {
 }
 
 void ResultList::RefreshAttrsFromDisk(int maxItems) {
-    if (!res_ || !res_->data || maxItems <= 0) return;
-    const size_t n = (std::min)(res_->items.size(), static_cast<size_t>(maxItems));
-    for (size_t k = 0; k < n; ++k) {
-        uint32_t id = res_->items[k];
-        if (res_->data->entries[id].IsDir()) continue;
-        std::wstring path = res_->data->FullPath(id);
-        WIN32_FILE_ATTRIBUTE_DATA fad{};
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) continue;
-        if (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        ULARGE_INTEGER sz; sz.HighPart = fad.nFileSizeHigh; sz.LowPart = fad.nFileSizeLow;
-        ULARGE_INTEGER mt; mt.HighPart = fad.ftLastWriteTime.dwHighDateTime; mt.LowPart = fad.ftLastWriteTime.dwLowDateTime;
-        attrOv_[id] = AttrOv{sz.QuadPart, mt.QuadPart};
+    if (!res_ || !res_->data || maxItems <= 0 || res_->items.empty()) return;
+    const size_t limit = std::min(res_->items.size(), static_cast<size_t>(maxItems));
+    std::vector<uint32_t> items;
+    items.reserve(limit);
+    std::unordered_set<uint32_t> seen;
+    seen.reserve(limit);
+    auto add = [&](size_t row) {
+        const uint32_t item = res_->items[row];
+        if (!res_->data->entries[item].IsDir() && seen.insert(item).second) items.push_back(item);
+    };
+    const size_t top = static_cast<size_t>(std::max(0, ListView_GetTopIndex(hwnd_)));
+    const size_t page = static_cast<size_t>(std::max(0, ListView_GetCountPerPage(hwnd_))) + 1;
+    const size_t visibleEnd = std::min(res_->items.size(), top + page);
+    for (size_t row = top; row < visibleEnd && items.size() < limit; ++row) add(row);
+    int selected = selectedCount_;
+    for (size_t row = 0; row < sel_.size() && items.size() < limit && selected > 0; ++row) {
+        if (sel_[row]) { add(row); --selected; }
     }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    for (size_t row = 0; row < limit && items.size() < limit; ++row) add(row);
+    if (items.empty()) return;
+
+    {
+        std::lock_guard lk(attrMu_);
+        attrRequest_ = {res_->data, std::move(items), ++attrGeneration_};
+        attrUpdateData_.reset();
+        attrUpdates_.clear();
+    }
+    if (!attrThread_.joinable()) {
+        attrThread_ = std::thread([this, notify = GetParent(hwnd_)] { AttrWorker(notify); });
+    }
+    attrCv_.notify_one();
+}
+
+void ResultList::AttrWorker(HWND notify) {
+    using Clock = std::chrono::steady_clock;
+    for (;;) {
+        AttrRequest request;
+        {
+            std::unique_lock lk(attrMu_);
+            attrCv_.wait(lk, [&] { return attrQuit_ || attrRequest_.data; });
+            if (attrQuit_) return;
+            request = std::move(attrRequest_);
+        }
+
+        constexpr size_t kBatchSize = 64;
+        std::vector<AttrUpdate> batch;
+        batch.reserve(kBatchSize);
+        auto postedAt = Clock::now();
+        for (size_t i = 0; i < request.items.size() && request.generation == attrGeneration_; ++i) {
+            const auto item = request.items[i];
+            const auto path = request.data->FullPath(item);
+            WIN32_FILE_ATTRIBUTE_DATA data{};
+            std::optional<AttrOv> attrs;
+            if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) &&
+                !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                const uint64_t size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+                const uint64_t mtime = (static_cast<uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32) | data.ftLastWriteTime.dwLowDateTime;
+                attrs = AttrOv{size, mtime};
+            }
+            batch.push_back({item, attrs});
+            const auto now = Clock::now();
+            if (batch.size() < kBatchSize && i + 1 < request.items.size() &&
+                now - postedAt < std::chrono::milliseconds(40)) continue;
+
+            bool notifyUi;
+            {
+                std::lock_guard lk(attrMu_);
+                if (request.generation != attrGeneration_) break;
+                notifyUi = attrUpdates_.empty();
+                attrUpdateData_ = request.data;
+                attrUpdates_.insert(attrUpdates_.end(), batch.begin(), batch.end());
+            }
+            if (notifyUi) PostMessageW(notify, WM_APP_FILE_ATTRIBUTES, 0, 0);
+            batch.clear();
+            postedAt = now;
+        }
+    }
+}
+
+bool ResultList::ApplyRefreshedAttrs() {
+    std::shared_ptr<const IndexData> data;
+    std::vector<AttrUpdate> updates;
+    {
+        std::lock_guard lk(attrMu_);
+        data = std::move(attrUpdateData_);
+        updates.swap(attrUpdates_);
+    }
+    if (!res_ || !res_->data || !data || updates.empty()) return false;
+    bool changed = false;
+    for (const auto& update : updates) {
+        const auto item = FindEntryAfterUpdate(*data, update.item, *res_->data);
+        if (item == kNoParent) continue;
+        if (update.attrs) {
+            attrOv_[item] = *update.attrs;
+            changed = true;
+        } else if (attrOv_.erase(item) > 0) {
+            changed = true;
+        }
+    }
+    if (changed) InvalidateRect(hwnd_, nullptr, FALSE);
+    return changed;
 }
 
 int ResultList::IconFor(uint32_t i) {
@@ -678,8 +786,8 @@ bool ResultList::OnNotify(NMHDR* nm, LRESULT* out, bool* selectionChanged) {
                 }
                 break;
             }
-            case ColSize: if (d.entries[i].IsDir()) o[0] = 0; else FormatSizeInto(d.entries[i].size, o, cap); break;
-            case ColDate: FormatTimeInto(d.entries[i].mtime, o, cap); break;
+            case ColSize: if (d.entries[i].IsDir()) o[0] = 0; else FormatSizeInto(DisplaySize(i), o, cap); break;
+            case ColDate: FormatTimeInto(DisplayMtime(i), o, cap); break;
             }
         }
         return true;

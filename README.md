@@ -14,7 +14,7 @@ Windows 上的极速文件名搜索工具，交互参考 voidtools Everything 1.
 - 结果操作：Enter 打开、Ctrl+Enter 打开所在位置并选中、双击打开、右键菜单（打开 / 打开路径 / 复制完整路径 / 复制名称 / 属性）、Ctrl+Shift+C 复制路径、键入名称跳转。
 - 全局热键 **Ctrl+Alt+Space** 切换显示/隐藏（被占用时托盘气泡 + 状态栏红字提示）；**双击 Ctrl** 切换（`WH_KEYBOARD_LL`，可在“工具”菜单关闭）。
 - 显示时移动到鼠标所在显示器、聚焦并全选搜索框；Esc 先清空、再隐藏到托盘；关闭按钮隐藏到托盘；托盘左键切换、右键菜单。
-- 单实例：再次启动只会唤出已有窗口。`-startup` 参数启动时隐藏。
+- 单实例：再次启动会唤出已有窗口并应用搜索参数，支持资源管理器「用闪寻搜索」。`-startup` 参数启动时隐藏。
 - 主题：跟随系统 / 浅色 / 深色；标题栏 DWM 深色；Win11 圆角 + Mica，Win10 回退实色。
 - PerMonitorV2 DPI、comctl32 v6、长路径（清单内声明）。
 - 设置保存在 `%APPDATA%\FlashFind\FlashFind.ini`（窗口位置、列宽、主题、热键、索引根目录/排除目录）。
@@ -38,12 +38,13 @@ cmake --build build\Release
 |---|---|
 | Ctrl+Alt+Space / 双击 Ctrl | 显示 / 隐藏（全局） |
 | ↓ / PgDn（搜索框中） | 进入结果列表 |
-| Enter / Ctrl+Enter | 打开 / 打开所在位置 |
+| Enter / Ctrl+Enter | 打开 / 按目录打开所在位置并选中 |
 | Alt+Enter | 属性 |
 | Ctrl+Shift+C | 复制完整路径 |
+| Ctrl+V（结果列表中） | 粘贴到选中文件夹或选中文件所在目录 |
 | Ctrl+F / F3 / Alt+D | 聚焦搜索框 |
 | Esc | 清空搜索；为空时隐藏到托盘 |
-| F5 / Ctrl+F5 | 刷新当前结果与选中项属性 / 重建索引 |
+| F5 / Ctrl+F5 | 后台刷新结果属性，优先可见项和选中项 / 重建索引 |
 | Ctrl+W / Ctrl+Q | 隐藏 / 退出 |
 
 ## ini 示例

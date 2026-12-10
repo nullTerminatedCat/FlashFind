@@ -1,6 +1,7 @@
 #include "FileOps.h"
 #include "App.h"
 #include "Dpi.h"
+#include "Index.h"
 #include "Theme.h"
 #include <shellapi.h>
 #include <shobjidl.h>
@@ -8,6 +9,8 @@
 #include <shlguid.h>
 #include <commctrl.h>
 #include <algorithm>
+#include <type_traits>
+#include <unordered_map>
 
 #ifndef FOFX_RECYCLEONDELETE
 #define FOFX_RECYCLEONDELETE 0x00080000
@@ -23,6 +26,11 @@ template <class T> struct Com {
     T* operator->() const { return p; }
     explicit operator bool() const { return p != nullptr; }
 };
+
+struct FreePidl {
+    void operator()(PIDLIST_ABSOLUTE item) const noexcept { ILFree(item); }
+};
+using Pidl = std::unique_ptr<std::remove_pointer_t<PIDLIST_ABSOLUTE>, FreePidl>;
 
 std::wstring HrText(HRESULT hr) {
     wchar_t* t = nullptr;
@@ -50,6 +58,37 @@ HRESULT MakeItemArray(const std::vector<std::wstring>& paths, IShellItemArray** 
     return ids.empty() && SUCCEEDED(hr) ? E_INVALIDARG : hr;
 }
 } // namespace
+
+void OpenItemLocations(const IndexData& data, const std::vector<uint32_t>& items) {
+    std::unordered_map<uint32_t, size_t> groupByParent;
+    std::vector<std::vector<uint32_t>> groups;
+    for (uint32_t item : items) {
+        const auto [group, added] = groupByParent.try_emplace(data.entries[item].parent, groups.size());
+        if (added) groups.emplace_back();
+        groups[group->second].push_back(item);
+    }
+
+    for (const auto& group : groups) {
+        const uint32_t parent = data.entries[group.front()].parent;
+        Pidl folder;
+        if (parent != kNoParent && group.size() > 1) folder.reset(ILCreateFromPathW(data.FullPath(parent).c_str()));
+        std::vector<Pidl> absoluteItems;
+        std::vector<PCUITEMID_CHILD> children;
+        for (uint32_t item : group) {
+            Pidl absolute(ILCreateFromPathW(data.FullPath(item).c_str()));
+            if (!absolute) continue;
+            if (!folder || !ILIsParent(folder.get(), absolute.get(), TRUE)) {
+                SHOpenFolderAndSelectItems(absolute.get(), 0, nullptr, 0);
+                continue;
+            }
+            children.push_back(ILFindLastID(absolute.get()));
+            absoluteItems.push_back(std::move(absolute));
+        }
+        if (!children.empty() && FAILED(SHOpenFolderAndSelectItems(folder.get(), static_cast<UINT>(children.size()), children.data(), 0))) {
+            for (const auto& item : absoluteItems) SHOpenFolderAndSelectItems(item.get(), 0, nullptr, 0);
+        }
+    }
+}
 
 bool ValidFileName(const std::wstring& n) {
     if (n.empty() || n == L"." || n == L".." || n.size() > 255) return false;

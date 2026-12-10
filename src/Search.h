@@ -3,6 +3,7 @@
 #include "Index.h"
 #include <condition_variable>
 #include <functional>
+#include <utility>
 
 namespace ff {
 
@@ -67,8 +68,12 @@ private:
     bool quit_ = false, pending_ = false;
     std::wstring query_, filter_; MatchOpts opts_;
     SortSpec sort_;
-    // 只改排序时复用上次的匹配结果（仅搜索线程访问）
-    std::wstring lastQ_; std::shared_ptr<const IndexData> lastD_; std::vector<uint32_t> lastItems_;
+    // 缓存按名称升序的匹配项（仅搜索线程访问）。
+    std::wstring lastQ_, lastFilter_;
+    MatchOpts lastOpts_;
+    std::vector<std::pair<uint64_t, uint64_t>> lastDates_;
+    std::shared_ptr<const IndexData> lastD_;
+    std::vector<uint32_t> lastItems_;
     const IndexData* rankFor_ = nullptr; std::shared_ptr<const IndexData> rankHold_; std::vector<uint32_t> rank_;
     std::shared_ptr<const IndexData> data_;
     std::atomic<uint64_t> gen_{0};

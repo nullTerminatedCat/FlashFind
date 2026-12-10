@@ -7,6 +7,7 @@
 #include <unordered_set>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace ff {
@@ -29,12 +30,15 @@ public:
 
     int SelectedCount() const { return selectedCount_; }
     std::vector<uint32_t> Selection() const;
+    std::wstring PasteDestination() const;
     int FocusedIndex() const;
     void SelectRow(int row);
     void SelectAll();
     void ClearSelection();
-    // F5：对当前结果集（有上限）从磁盘刷新 size/mtime 覆盖显示；不改索引结构
+    // F5：优先后台刷新可见项和选中项，分批交还界面线程。
     void RefreshAttrsFromDisk(int maxItems = 8000);
+    bool ApplyRefreshedAttrs();
+    uint64_t DisplaySize(uint32_t entry) const;
     std::vector<int> ColumnWidths() const;   // 逻辑像素；隐藏列返回记住的宽度
     bool ColumnVisible(int c) const { return c == ColName || GetSettingsVisible(c); }
     void SetColumnVisible(int c, bool v);
@@ -56,8 +60,8 @@ private:
     bool SyncSelFromNotify(int row, UINT oldSt, UINT newSt);
     bool SyncSelRange(int from, int to, UINT oldSt, UINT newSt);
     void ApplySelToListView();
-    uint64_t DisplaySize(uint32_t entry) const;
     uint64_t DisplayMtime(uint32_t entry) const;
+    void AttrWorker(HWND notify);
 
     HWND hwnd_ = nullptr;
     SortSpec sort_; int sortClicks_ = 0; int lastDblCol_ = -1; ULONGLONG lastDblTick_ = 0;
@@ -87,6 +91,20 @@ private:
     bool applyingSel_ = false;  // ApplySelToListView 期间忽略 LVN 回写，避免清空 sel_
     struct AttrOv { uint64_t size = 0, mtime = 0; };
     std::unordered_map<uint32_t, AttrOv> attrOv_;   // entry id -> 磁盘刷新覆盖
+    struct AttrRequest {
+        std::shared_ptr<const IndexData> data;
+        std::vector<uint32_t> items;
+        uint64_t generation = 0;
+    };
+    struct AttrUpdate { uint32_t item; std::optional<AttrOv> attrs; };
+    std::mutex attrMu_;
+    std::condition_variable attrCv_;
+    std::atomic<uint64_t> attrGeneration_{0};
+    bool attrQuit_ = false;
+    AttrRequest attrRequest_;
+    std::shared_ptr<const IndexData> attrUpdateData_;
+    std::vector<AttrUpdate> attrUpdates_;
+    std::thread attrThread_;
 };
 
 } // namespace ff

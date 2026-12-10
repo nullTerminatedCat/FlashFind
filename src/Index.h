@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <cstdint>
 #include <memory>
@@ -195,6 +196,7 @@ public:
         const VolumeConfig* Vol(const std::wstring& root) const;
     };
     void Start(HWND notifyHwnd, Options opt);
+    void RequestRefresh();
     void Stop();
     ~Indexer() { Stop(); }
 
@@ -210,7 +212,13 @@ public:
     static std::wstring DefaultDbPath();
 
 private:
-    void Run(HWND hwnd, Options opt);
+    struct WorkerState {
+        std::shared_ptr<IndexData> snapshot;
+        std::vector<VolumeInfo> volumes;  // 游标可以在未发布新快照时推进。
+        bool recordsDirty = false;
+        bool cursorsDirty = false;
+    };
+    void Run(HWND hwnd, Options opt, WorkerState& state);
     void Publish(HWND hwnd, std::shared_ptr<IndexData> d);
     bool BuildVolume(VolumeData& v, const Options& opt, std::wstring& note);
 
@@ -219,6 +227,8 @@ private:
     std::atomic<IndexPhase> phase_{IndexPhase::Idle};
     std::atomic<size_t> progress_{0};
     mutable std::mutex mu_;
+    std::condition_variable refreshCv_;
+    bool refreshRequested_ = false;
     std::shared_ptr<const IndexData> data_;
     std::wstring current_;
     IndexStats stats_;

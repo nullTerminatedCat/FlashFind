@@ -8,6 +8,11 @@
 
 namespace ff {
 
+static std::wstring_view FileExtension(std::wstring_view name) {
+    const auto dot = name.rfind(L'.');
+    return dot == std::wstring_view::npos ? std::wstring_view{} : name.substr(dot + 1);
+}
+
 std::vector<std::wstring> ParseTerms(const std::wstring& query) {
     // 空格分隔 = AND；"..." 为整体短语；词按折叠表折叠
     InitFold();
@@ -439,8 +444,7 @@ bool Eval(const Query& q, uint32_t ni, EvalCtx& c) {
     case QNode::Date: return e.mtime >= n.lo && e.mtime <= n.hi;
     case QNode::Ext: {
         if (e.IsDir()) return false;
-        size_t dot = c.name.rfind(L'.');
-        std::wstring_view ext = dot == std::wstring_view::npos ? std::wstring_view{} : c.name.substr(dot + 1);
+        const auto ext = FileExtension(c.name);
         for (auto& x : n.exts) {
             if (x.size() != ext.size()) continue;
             size_t k = 0; while (k < x.size() && Fold(ext[k]) == x[k]) ++k;
@@ -491,8 +495,8 @@ std::shared_ptr<Query> CompileQuery(const std::wstring& text, MatchOpts opts, co
 const std::vector<std::wstring>& QueryHighlight(const Query& q) { return q.highlight; }
 const std::wstring& QueryError(const Query& q) { return q.error; }
 
-bool SearchQuery(const IndexData& d, const Query& q, std::vector<uint32_t>& out, const std::function<bool()>& cancelled) {
-    const auto& order = d.byName;
+static bool SearchCandidates(const IndexData& d, const Query& q, const std::vector<uint32_t>& order,
+                             std::vector<uint32_t>& out, const std::function<bool()>& cancelled) {
     out.clear();
     if (!q.error.empty()) return true;   // 正则错误：无结果
     if (q.everything || q.root < 0) { out = order; return true; }
@@ -509,7 +513,7 @@ bool SearchQuery(const IndexData& d, const Query& q, std::vector<uint32_t>& out,
         pcre2_match_data_16* md = q.hasRegex ? pcre2_match_data_create_16(1, nullptr) : nullptr;
         struct MdFree { pcre2_match_data_16* m; ~MdFree() { if (m) pcre2_match_data_free_16(m); } } mdf{md};
         for (size_t k = b; k < e; ++k) {
-            if ((k & 0x3FFF) == 0 && (stop || cancelled())) { stop = true; return; }
+            if (((k - b) & 0x3FFF) == 0 && (stop || cancelled())) { stop = true; return; }
             uint32_t i = order[k];
             EvalCtx c{d, i, d.Name(i), full, md};
             if (Eval(q, root, c)) o.push_back(i);
@@ -524,6 +528,10 @@ bool SearchQuery(const IndexData& d, const Query& q, std::vector<uint32_t>& out,
     out.reserve(total);
     for (auto& p : parts) out.insert(out.end(), p.begin(), p.end());
     return true;
+}
+
+bool SearchQuery(const IndexData& d, const Query& q, std::vector<uint32_t>& out, const std::function<bool()>& cancelled) {
+    return SearchCandidates(d, q, d.byName, out, cancelled);
 }
 
 // 旧接口：已折叠的词做 AND（测试使用）
@@ -591,6 +599,8 @@ void SortItems(const IndexData& d, std::vector<uint32_t>& items, SortSpec s,
     struct K { uint64_t k; uint32_t pos; uint32_t id; };
     std::vector<K> v(n);
     const bool desc = s.desc;
+    constexpr size_t kExtensionPrefix = 4;  // 64 位键可容纳 4 个折叠后的 UTF-16 字符。
+    std::vector<uint16_t> extensionTail(s.col == SortCol::Ext ? n : 0);
     unsigned nt = std::max(1u, std::min(std::thread::hardware_concurrency(), 16u));
     if (n < 50000) nt = 1;
     auto fill = [&](size_t b, size_t e) {
@@ -602,14 +612,15 @@ void SortItems(const IndexData& d, std::vector<uint32_t>& items, SortSpec s,
             case SortCol::Date: key = en.mtime; break;
             case SortCol::Name: key = namePos[i]; break;
             case SortCol::Ext: {
-                // 键：扩展名折叠序（按字符打包进 uint64，超过的截断；同扩展名保持原序）
-                auto nm = d.Name(i);
-                size_t dot = en.IsDir() ? std::wstring_view::npos : nm.rfind(L'.');
-                uint64_t h = 0;
-                if (dot != std::wstring_view::npos && dot + 1 < nm.size()) {
-                    for (size_t k = dot + 1; k < nm.size() && k < dot + 1 + 8; ++k) h = (h << 8) | (Fold(nm[k]) & 0xFF);
+                const auto name = d.Name(i);
+                const auto ext = en.IsDir() ? std::wstring_view{} : FileExtension(name);
+                key = 0;
+                // 左对齐并在末尾补零，使短扩展名与长扩展名遵循相同的字典序。
+                for (size_t j = 0; j < std::min(ext.size(), kExtensionPrefix); ++j) {
+                    key |= static_cast<uint64_t>(Fold(ext[j])) << (16 * (kExtensionPrefix - 1 - j));
                 }
-                key = h;
+                if (ext.size() > kExtensionPrefix)
+                    extensionTail[k] = static_cast<uint16_t>(name.size() - ext.size() + kExtensionPrefix);
                 break;
             }
             default: key = en.parent == kNoParent || !folderRank ? 0 : (*folderRank)[en.parent]; break;
@@ -617,7 +628,18 @@ void SortItems(const IndexData& d, std::vector<uint32_t>& items, SortSpec s,
             v[k] = {desc ? ~key : key, static_cast<uint32_t>(k), i};
         }
     };
-    auto less = [](const K& a, const K& b) { return a.k != b.k ? a.k < b.k : a.pos < b.pos; };
+    auto less = [&](const K& a, const K& b) {
+        if (a.k != b.k) return a.k < b.k;
+        if (s.col == SortCol::Ext && (extensionTail[a.pos] || extensionTail[b.pos])) {
+            const auto tail = [&](const K& item) {
+                const auto offset = extensionTail[item.pos];
+                return offset ? d.Name(item.id).substr(offset) : std::wstring_view{};
+            };
+            const int cmp = CompareFold(tail(a), tail(b));
+            if (cmp) return desc ? cmp > 0 : cmp < 0;
+        }
+        return a.pos < b.pos;
+    };
     // 分块：填键 + 排序并行；然后两两归并
     std::vector<size_t> bounds(nt + 1);
     for (unsigned t = 0; t <= nt; ++t) bounds[t] = n * t / nt;
@@ -666,6 +688,10 @@ uint64_t Searcher::Request(const std::wstring& query, std::shared_ptr<const Inde
 
 std::shared_ptr<SearchResult> Searcher::Latest() { std::lock_guard lk(mu_); return latest_; }
 
+static bool PlainSearchText(std::wstring_view text) {
+    return text.find_first_of(L"\"!|<>*?:\\/\x01") == std::wstring_view::npos;
+}
+
 void Searcher::Loop() {
     for (;;) {
         std::wstring q, flt; MatchOpts ox; std::shared_ptr<const IndexData> d; uint64_t g; SortSpec so;
@@ -680,13 +706,26 @@ void Searcher::Loop() {
         auto res = std::make_shared<SearchResult>();
         auto cq = CompileQuery(q, ox, flt);
         res->generation = g; res->data = d; res->terms = cq->highlight; res->sort = so; res->error = cq->error;
-        // 复用键：选项变化也必须重搜
-        wchar_t ob[8]; swprintf_s(ob, L"%d%d%d%d", ox.matchCase, ox.matchWholeWord, ox.matchPath, ox.matchRegex);
-        q = std::wstring(ob) + L"\x04" + flt + L"\x05" + q;
-        if (d == lastD_ && q == lastQ_) res->items = lastItems_;   // 只改了排序
+        const bool sameScope = d == lastD_ && ox == lastOpts_ && flt == lastFilter_;
+        // 日期范围可随时间变化。每次编译后的范围也须相同，才可以复用带日期条件的查询结果。
+        std::vector<std::pair<uint64_t, uint64_t>> dates;
+        for (const auto& node : cq->nodes) {
+            if (node.kind == QNode::Date) dates.emplace_back(node.lo, node.hi);
+        }
+        if (sameScope && dates == lastDates_ && q == lastQ_) res->items = lastItems_;   // 只改了排序
         else {
-            if (!SearchQuery(*d, *cq, res->items, [&] { return gen_ != g; })) continue;
-            lastD_ = d; lastQ_ = q; lastItems_ = res->items;
+            // 追加普通子串或 AND 词只能收窄结果；全字、正则和高级语法可能命中新的条目。
+            const bool narrows = sameScope && dates == lastDates_ && !ox.matchRegex && !ox.matchWholeWord &&
+                                 q.size() > lastQ_.size() && q.starts_with(lastQ_) &&
+                                 PlainSearchText(q) && lastItems_.size() < d->byName.size();
+            const auto& candidates = narrows ? lastItems_ : d->byName;
+            if (!SearchCandidates(*d, *cq, candidates, res->items, [&] { return gen_ != g; })) continue;
+            lastD_ = d;
+            lastQ_ = std::move(q);
+            lastFilter_ = std::move(flt);
+            lastOpts_ = ox;
+            lastDates_ = std::move(dates);
+            lastItems_ = res->items;
         }
         if (so.col == SortCol::Path && rankFor_ != d.get()) { rank_ = BuildFolderPathRank(*d); rankFor_ = d.get(); rankHold_ = d; }
         if (gen_ != g) continue;

@@ -263,11 +263,36 @@ void Indexer::Start(HWND hwnd, Options opt) {
     stop_ = false;
     busy_ = true;
     hwnd_ = hwnd;
-    thread_ = std::thread([this, hwnd, opt = std::move(opt)]() mutable { Run(hwnd, std::move(opt)); });
+    thread_ = std::thread([this, hwnd, opt = std::move(opt)]() mutable {
+        WorkerState state;
+        while (!stop_) {
+            Run(hwnd, opt, state);
+            std::unique_lock lk(mu_);
+            refreshCv_.wait(lk, [&] { return stop_ || refreshRequested_; });
+            if (stop_) return;
+            refreshRequested_ = false;
+            opt.forceRebuild = false;
+            busy_ = true;
+        }
+    });
+}
+
+void Indexer::RequestRefresh() {
+    {
+        std::lock_guard lk(mu_);
+        if (stop_) return;
+        refreshRequested_ = true;
+    }
+    refreshCv_.notify_one();
 }
 
 void Indexer::Stop() {
-    stop_ = true;
+    {
+        std::lock_guard lk(mu_);
+        stop_ = true;
+        refreshRequested_ = false;
+    }
+    refreshCv_.notify_one();
     if (thread_.joinable()) thread_.join();
     busy_ = false;
     phase_ = IndexPhase::Idle;
@@ -379,7 +404,7 @@ static bool JournalLost(DWORD e) {
     return e == ERROR_JOURNAL_ENTRY_DELETED || e == ERROR_JOURNAL_NOT_ACTIVE || e == ERROR_JOURNAL_DELETE_IN_PROGRESS;
 }
 
-void Indexer::Run(HWND hwnd, Options opt) {
+void Indexer::Run(HWND hwnd, Options opt, WorkerState& state) {
     InitFold();
     for (auto& r : opt.roots) while (!r.empty() && r.back() == L'\\') r.pop_back();
     const uint64_t cfg = ConfigHash(opt.excludes, opt.volumes);
@@ -405,15 +430,18 @@ void Indexer::Run(HWND hwnd, Options opt) {
         return v;
     };
 
-    // 1) 加载上次的数据库（启动时绝不全量重扫）
-    std::shared_ptr<IndexData> cur;
+    // 第一次从磁盘载入。手动刷新沿用索引线程手中的快照和最新游标。
+    auto& cur = state.snapshot;
+    auto& vs = state.volumes;
     std::wstring err;
-    if (!opt.forceRebuild && !opt.dbPath.empty()) {
+    if (!cur && !opt.forceRebuild && !opt.dbPath.empty()) {
         phase_ = IndexPhase::Loading;
         if (hwnd) PostMessageW(hwnd, WM_APP_INDEX_PROGRESS, 0, 0);
         auto t = Clock::now();
         cur = LoadDb(opt.dbPath, err);
         if (cur) {
+            vs = cur->volumes;
+            state.recordsDirty = cur->dbVersion != kDbVersion;
             st.loadSec = Sec(t); st.loadedFromDb = true;
             Log(L"loaded %zu folders, %zu files, in %f seconds", cur->folders, cur->files, st.loadSec);
             setStats();
@@ -425,8 +453,7 @@ void Indexer::Run(HWND hwnd, Options opt) {
     if (stop_) { finish(); return; }
 
     std::wstring note;
-    bool recordsChanged = false, cursorMoved = false;
-    std::vector<VolumeInfo> vs;
+    bool recordsChanged = false;
     LiveUpdater::Lookup lookup = [&](uint32_t vi, const std::vector<uint64_t>& frns, std::vector<LookupResult>& out) {
         if (src_) src_->Lookup(vs[vi].root, frns, out);
     };
@@ -455,7 +482,6 @@ void Indexer::Run(HWND hwnd, Options opt) {
     };
 
     if (cur) {
-        vs = cur->volumes;
         if (!opt.updateAfterLoad) { finish(); return; }
         phase_ = IndexPhase::Updating;
         auto t = Clock::now();
@@ -501,7 +527,7 @@ void Indexer::Run(HWND hwnd, Options opt) {
                 upd->Apply(vi, ev, lookup);
                 if (!ev.empty()) Log(L"%s: processed ntfs usn records in %f seconds（%zu 条）", v.root.c_str(), Sec(tp), ev.size());
             }
-            if (nx != v.nextUsn) { v.nextUsn = nx; cursorMoved = true; }
+            if (nx != v.nextUsn) { v.nextUsn = nx; state.cursorsDirty = true; }
         }
         // 过期卷 / 新卷：只重建该卷（NTFS 用 MFT，需要管理员）；做不到就保留旧数据并提示
         std::vector<VolumeData> rebuilt;
@@ -540,7 +566,6 @@ void Indexer::Run(HWND hwnd, Options opt) {
             recordsChanged = true;
         } else if (upd->Dirty()) {
             cur = upd->Commit();
-            cur->volumes = vs;
             auto& s2 = upd->LastStats();
             Log(L"rescan update db: %zu 条记录，新建 %zu 删除 %zu 改名 %zu 修改 %zu，插入 %zu 移除 %zu，用时 %.1f+%.1f ms",
                 s2.events, s2.creates, s2.deletes, s2.renames, s2.modifies, s2.inserted, s2.removed, s2.applyMs, s2.commitMs);
@@ -550,7 +575,6 @@ void Indexer::Run(HWND hwnd, Options opt) {
         if (!recordsChanged)
             for (uint32_t vi = 0; vi < vs.size(); ++vi)
                 if (keep[vi] && vs[vi].ntfs && !stale[vi] && !needAdmin[vi]) Log(L"%s: using existing NTFS index", vs[vi].root.c_str());
-        if (cur->dbVersion != kDbVersion) recordsChanged = true;   // 旧版本数据库升级需要整库保存一次
         st.updateSec = Sec(t);
         if (structural || anyRebuilt || excludesChanged) vs = cur->volumes;
     } else {
@@ -577,25 +601,41 @@ void Indexer::Run(HWND hwnd, Options opt) {
     st.note = note;
     if (!note.empty()) Log(L"%s", note.c_str());
 
-    auto save = [&](bool full) {
+    auto save = [&] {
+        if (opt.dbPath.empty() || (!state.recordsDirty && !state.cursorsDirty)) return;
         auto t = Clock::now();
         phase_ = IndexPhase::Saving;
-        if (full) {
-            if (Ghosts(*cur)) {   // 保存前清除幽灵条目（不重读 MFT、不重新排序）
-                auto c2 = ClearGhosts(*cur, &st.ghostsCleared);
-                cur = c2;
-                if (upd) upd->Rebase(cur);
-                Publish(hwnd, cur);
-            }
-            cur->volumes = vs; cur->configHash = cfg; cur->dbVersion = kDbVersion;
-            if (SaveDb(opt.dbPath, *cur, opt.compress, &st.dbBytes)) { st.saveSec = Sec(t); st.fullSave = true; Log(L"保存数据库 %llu 字节，用时 %.2f 秒", st.dbBytes, st.saveSec); }
-        } else if (UpdateDbVolumes(opt.dbPath, vs)) {
-            st.headerOnlyUpdate = true; st.saveSec = Sec(t);
+        if (!state.recordsDirty && UpdateDbVolumes(opt.dbPath, vs)) {
+            state.cursorsDirty = false;
+            st.headerOnlyUpdate = true;
+            st.saveSec = Sec(t);
             Log(L"无记录变化：只更新卷表（Journal ID + Next USN），用时 %.3f 秒", st.saveSec);
+            return;
+        }
+        state.recordsDirty = true;
+        if (Ghosts(*cur)) {   // 保存前清除幽灵条目（不重读 MFT、不重新排序）
+            cur = ClearGhosts(*cur, &st.ghostsCleared);
+            cur->volumes = vs;
+            cur->dbVersion = kDbVersion;
+            if (upd) upd->Rebase(cur);
+            Publish(hwnd, cur);
+        }
+        // 用最新游标写卷表，保持已发布的查询快照不可变。失败后保留待保存状态以供重试。
+        if (SaveDb(opt.dbPath, *cur, vs, opt.compress, &st.dbBytes)) {
+            state.recordsDirty = false;
+            state.cursorsDirty = false;
+            st.saveSec = Sec(t);
+            st.fullSave = true;
+            Log(L"保存数据库 %llu 字节，用时 %.2f 秒", st.dbBytes, st.saveSec);
         }
     };
-    if (recordsChanged) { cur->volumes = vs; Publish(hwnd, cur); }
-    if (!opt.dbPath.empty()) { if (recordsChanged) save(true); else if (cursorMoved) save(false); }
+    if (recordsChanged) {
+        cur->volumes = vs;
+        cur->dbVersion = kDbVersion;
+        Publish(hwnd, cur);
+        state.recordsDirty = true;
+    }
+    save();
     setStats();
     finish();
 
@@ -609,18 +649,24 @@ void Indexer::Run(HWND hwnd, Options opt) {
     if (!anyMon) { closeVols(); return; }
     upd = std::make_unique<LiveUpdater>(cur);
     setFilters();
-    bool dbDirty = false; cursorMoved = false;
     std::vector<Clock::time_point> retryAt(vs.size(), Clock::now());
-    while (!stop_) {
-        for (int k = 0; k < std::max(1, opt.monitorDelayMs / 50) && !stop_; ++k) Sleep(50);
-        if (stop_) break;
+    auto waitForRefresh = [&](std::chrono::milliseconds delay) {
+        std::unique_lock lk(mu_);
+        return refreshCv_.wait_for(lk, delay, [&] { return stop_ || refreshRequested_; });
+    };
+    // 手动刷新结束当前轮询，由同一线程使用内存快照和游标补齐各卷的增量。
+    while (!waitForRefresh(std::chrono::milliseconds(std::max(50, opt.monitorDelayMs)))) {
         bool rebuiltAny = false;
         LogBatch lb;   // 每批一次写日志
         if (src_ && !src_->Alive()) {   // 服务连接断开：重连
             std::wstring w2;
             srcHolder = MftIndexer::IsElevated() ? MakeLocalSource() : ConnectService(opt.allowConsoleService, &w2);
             src_ = srcHolder.get();
-            if (!src_) { Log(L"ntfs monitor read error %lu retrying in 30 seconds", ERROR_BROKEN_PIPE); for (int k = 0; k < 600 && !stop_; ++k) Sleep(50); continue; }
+            if (!src_) {
+                Log(L"ntfs monitor read error %lu retrying in 30 seconds", ERROR_BROKEN_PIPE);
+                if (waitForRefresh(std::chrono::seconds(30))) break;
+                continue;
+            }
         }
         if (!src_) break;
         auto tBatch = Clock::now(); size_t nEv = 0;
@@ -651,14 +697,15 @@ void Indexer::Run(HWND hwnd, Options opt) {
                 continue;
             }
             if (!ev.empty()) { upd->Apply(vi, ev, lookup); nEv += ev.size(); }
-            if (nx != vs[vi].nextUsn) { vs[vi].nextUsn = nx; cursorMoved = true; }
+            if (nx != vs[vi].nextUsn) { vs[vi].nextUsn = nx; state.cursorsDirty = true; }
         }
         if (nEv) Log(L"processed ntfs usn records in %f seconds（%zu 条）", Sec(tBatch), nEv);
         if (upd->Dirty()) {
             cur = upd->Commit();
             cur->volumes = vs;
+            cur->dbVersion = kDbVersion;
             Publish(hwnd, cur);
-            dbDirty = true;
+            state.recordsDirty = true;
             auto& s2 = upd->LastStats();
             Log(L"rescan update db: %zu 条记录，新建 %zu 删除 %zu 改名 %zu 修改 %zu，插入 %zu 移除 %zu，用时 %.1f+%.1f ms",
                 s2.events, s2.creates, s2.deletes, s2.renames, s2.modifies, s2.inserted, s2.removed, s2.applyMs, s2.commitMs);
@@ -669,10 +716,12 @@ void Indexer::Run(HWND hwnd, Options opt) {
                 upd->Rebase(cur); setFilters();
                 Publish(hwnd, cur);
             }
-        } else if (rebuiltAny) { cur->volumes = vs; Publish(hwnd, cur); dbDirty = true; }
+        } else if (rebuiltAny) { cur->volumes = vs; Publish(hwnd, cur); state.recordsDirty = true; }
     }
     closeVols();
-    if (!opt.dbPath.empty()) { if (dbDirty) save(true); else if (cursorMoved) save(false); }
+    save();
+    setStats();
+    finish();
 }
 
 } // namespace ff
